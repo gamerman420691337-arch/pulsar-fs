@@ -1079,9 +1079,18 @@ impl PulsarDesktop {
 
         let path = PathBuf::from(self.consent_path.trim());
         let mut result = None;
-        if ui.button("Inspect consent").clicked() {
-            result = Some(crate::consent_status(&path, crate::consent_now_ns()));
-        }
+        ui.horizontal(|ui| {
+            if ui.button("Inspect consent").clicked() {
+                result = Some(crate::consent_status(&path, crate::consent_now_ns()));
+            }
+            if ui.button("Create least-permissive").clicked() {
+                let now = crate::consent_now_ns();
+                result = Some(
+                    crate::create_consent(&path, &RoleplayConsentDocument::least_permissive())
+                        .and_then(|_| crate::consent_status(&path, now)),
+                );
+            }
+        });
         if let Some(summary) = &self.consent_summary {
             ui.label(format!("Content class: {:?}", summary.content_class));
             ui.label(if summary.remote {
@@ -1090,23 +1099,40 @@ impl PulsarDesktop {
                 "Provider scope: Local"
             });
             ui.label(if summary.attested {
-                "Adult attestation recorded"
+                "Adult attestation recorded (local self-declaration, not verified)"
             } else {
                 "Adult attestation absent or withdrawn"
             });
             if let Some(reason) = summary.effect_refusal {
                 ui.label(format!("Effect eligibility refused: {reason}"));
             }
-            if ui
-                .add_enabled(summary.attested, egui::Button::new("Withdraw attestation"))
-                .clicked()
-            {
-                let now = crate::consent_now_ns();
-                result = Some(
-                    crate::withdraw_attestation(&path, now)
-                        .and_then(|_| crate::consent_status(&path, now)),
-                );
-            }
+            ui.horizontal(|ui| {
+                if !summary.attested && ui.button("Record 18+ attestation").clicked() {
+                    let now = crate::consent_now_ns();
+                    result = Some(
+                        crate::attest(&path, now).and_then(|_| crate::consent_status(&path, now)),
+                    );
+                }
+                if ui
+                    .add_enabled(summary.attested, egui::Button::new("Withdraw attestation"))
+                    .clicked()
+                {
+                    let now = crate::consent_now_ns();
+                    result = Some(
+                        crate::withdraw_attestation(&path, now)
+                            .and_then(|_| crate::consent_status(&path, now)),
+                    );
+                }
+                if summary.attested && ui.button("Grant operator consent").clicked() {
+                    let now = crate::consent_now_ns();
+                    let class = summary.content_class;
+                    result = Some((|| {
+                        let id = ParticipantRef::new("operator")?;
+                        crate::grant_consent(&path, id, class, now)?;
+                        crate::consent_status(&path, now)
+                    })());
+                }
+            });
             for participant in &summary.participants {
                 ui.horizontal(|ui| {
                     ui.label(&participant.reference);

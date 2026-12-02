@@ -1436,9 +1436,10 @@ fn reopen_after_transient_leases(config: EngineConfig) -> Result<Arc<Engine>> {
     loop {
         match Engine::open(config.clone()) {
             Err(error)
-                if error
+                if (error
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+                    || error.to_string().contains("during reader preflight"))
                     && std::time::Instant::now() < deadline =>
             {
                 std::thread::sleep(std::time::Duration::from_millis(5))
