@@ -116,6 +116,11 @@ impl PlayerPanel {
         self.normal_pending != 0 || self.urgent_pending != 0 || self.stop_pending
     }
 
+    /// Device state for the status bar: (connected, armed, playing).
+    pub(crate) fn device_state(&self) -> (bool, bool, bool) {
+        (self.status.connected, self.status.armed, self.status.playing)
+    }
+
     pub(crate) fn busy(&self) -> bool {
         self.rpc_pending() || self.status.busy
     }

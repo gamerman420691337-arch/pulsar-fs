@@ -42,6 +42,65 @@ pub(super) enum Tab {
     Roleplay,
 }
 
+/// The four top-level views. Each groups several pages (`Tab`s).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum View {
+    Library,
+    Watch,
+    Create,
+    Settings,
+}
+
+impl View {
+    const ALL: [View; 4] = [View::Library, View::Watch, View::Create, View::Settings];
+
+    fn label(self) -> &'static str {
+        match self {
+            View::Library => "Library",
+            View::Watch => "Watch",
+            View::Create => "Create",
+            View::Settings => "Settings",
+        }
+    }
+
+    fn pages(self) -> &'static [(Tab, &'static str)] {
+        match self {
+            View::Library => &[
+                (Tab::Library, "Folders"),
+                (Tab::Stash, "Stash"),
+                (Tab::Portable, "Projects"),
+            ],
+            View::Watch => &[
+                (Tab::Player, "Play"),
+                (Tab::Cinema, "Cinema"),
+                (Tab::Studio, "Edit"),
+                (Tab::Browser, "Browser live"),
+            ],
+            View::Create => &[
+                (Tab::Generator, "Generate"),
+                (Tab::Doctor, "Doctor"),
+                (Tab::Plugins, "Script plugins"),
+                (Tab::Roleplay, "Assistant"),
+            ],
+            View::Settings => &[
+                (Tab::Settings, "General"),
+                (Tab::Devices, "Devices"),
+                (Tab::Automation, "Automation"),
+                (Tab::ModelEvidence, "Models"),
+                (Tab::References, "Reference sets"),
+                (Tab::Evidence, "Capture evidence"),
+            ],
+        }
+    }
+
+    fn of(tab: Tab) -> View {
+        View::ALL
+            .into_iter()
+            .find(|view| view.pages().iter().any(|(page, _)| *page == tab))
+            .unwrap_or(View::Watch)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum GeneratorInputMode {
     Video,
@@ -1407,6 +1466,7 @@ impl eframe::App for PulsarDesktop {
             }
         }
         self.last_tick = now;
+        let view = View::of(self.tab);
         egui::TopBottomPanel::top("pulsar-header").show(context, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
@@ -1415,7 +1475,14 @@ impl eframe::App for PulsarDesktop {
                         .strong()
                         .color(Color32::from_rgb(62, 217, 226)),
                 );
-                ui.label("Local motion workstation");
+                ui.add_space(12.0);
+                for candidate in View::ALL {
+                    let text = RichText::new(candidate.label()).size(17.0);
+                    if ui.selectable_label(view == candidate, text).clicked() && view != candidate {
+                        self.tab = candidate.pages()[0].0;
+                    }
+                }
+                ui.add_space(12.0);
                 if self.tab != Tab::Player {
                     self.desktop_player.session_controls(ui);
                 }
@@ -1423,8 +1490,13 @@ impl eframe::App for PulsarDesktop {
                     ui.spinner();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label("Development build / unqualified output");
+                    ui.label(RichText::new("Development build").weak());
                 });
+            });
+            ui.horizontal(|ui| {
+                for (page, label) in view.pages() {
+                    ui.selectable_value(&mut self.tab, *page, *label);
+                }
             });
         });
         egui::TopBottomPanel::bottom("pulsar-status").show(context, |ui| {
@@ -1433,49 +1505,57 @@ impl eframe::App for PulsarDesktop {
                 ui.label("Inspect the engine before retrying. Reconnect checks the existing engine; it does not start another process.");
             }
             ui.horizontal(|ui| {
+                let (connected, armed, playing) = self.desktop_player.device_state();
+                let (color, device) = match (connected, armed, playing) {
+                    (_, true, true) => (Color32::from_rgb(62, 217, 226), "Handy playing"),
+                    (_, true, false) => (Color32::from_rgb(90, 200, 120), "Handy enabled"),
+                    (true, false, _) => (Color32::from_rgb(90, 200, 120), "Handy connected"),
+                    (false, false, _) => (Color32::GRAY, "No device enabled"),
+                };
+                ui.colored_label(color, "●");
+                ui.label(device);
+                ui.separator();
                 ui.label(&self.status);
                 if ui.add_enabled(!self.busy, egui::Button::new("Reconnect")).clicked() {
                     self.send(Command::Capabilities, None, None);
                 }
-            });
-        });
-        egui::SidePanel::left("pulsar-project")
-            .default_width(245.0)
-            .min_width(200.0)
-            .resizable(true)
-            .show(context, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for (tab, label) in [
-                            (Tab::Player, "Player"),
-                            (Tab::Studio, "Studio"),
-                            (Tab::Cinema, "Cinema"),
-                            (Tab::Generator, "Generator"),
-                            (Tab::ModelEvidence, "Model evidence"),
-                            (Tab::Browser, "Browser live"),
-                            (Tab::Library, "Library batches"),
-                            (Tab::References, "Reference sets"),
-                            (Tab::Doctor, "Doctor"),
-                            (Tab::Portable, "Portable projects"),
-                            (Tab::Devices, "Devices"),
-                            (Tab::Automation, "Automation"),
-                            (Tab::Stash, "Stash"),
-                            (Tab::Evidence, "Capture evidence"),
-                            (Tab::Plugins, "WASM editor"),
-                            (Tab::Settings, "Settings"),
-                            (Tab::Roleplay, "Roleplay"),
-                        ] {
-                            ui.selectable_value(&mut self.tab, tab, label);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let jobs = [
+                        (self.busy, "Engine working"),
+                        (self.library_panel.busy(), "Library batch running"),
+                        (self.desktop_player.busy(), "Player busy"),
+                        (self.reference_panel.busy(), "Reference set running"),
+                        (self.browser_live_panel.busy(), "Browser capture running"),
+                    ];
+                    match jobs.iter().find(|(active, _)| *active) {
+                        Some((_, label)) => {
+                            ui.label(*label);
+                            ui.spinner();
                         }
-                    });
-                    ui.separator();
-                    self.project_panel(ui);
+                        None => {
+                            ui.label(RichText::new("Idle").weak());
+                        }
+                    }
                 });
             });
+        });
+        let editing = matches!(view, View::Watch | View::Create) && self.tab != Tab::Player;
+        if editing || view == View::Library {
+            egui::SidePanel::left("pulsar-project")
+                .default_width(245.0)
+                .min_width(200.0)
+                .resizable(true)
+                .show(context, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        self.project_panel(ui);
+                    });
+                });
+        }
+        let show_timeline = editing || self.tab == Tab::References;
         egui::TopBottomPanel::bottom("pulsar-timeline")
             .resizable(true)
             .default_height(205.0)
-            .show(context, |ui| {
+            .show_animated(context, show_timeline, |ui| {
                 if self.tab == Tab::References {
                     if let Some(seconds) = self
                         .reference_panel
