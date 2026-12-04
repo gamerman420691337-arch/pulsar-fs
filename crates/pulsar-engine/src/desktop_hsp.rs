@@ -260,6 +260,12 @@ impl HspClient {
         Ok(())
     }
 
+    /// Device stroke window as fractions of the full stroke (0.0–1.0).
+    pub fn set_stroke(&mut self, min: f64, max: f64) -> Result<()> {
+        self.call("PUT", "/slider/stroke", Some(json!({ "min": min, "max": max })))?;
+        Ok(())
+    }
+
     pub fn stop(&mut self) -> Result<()> {
         self.call("PUT", "/hsp/stop", None)?;
         Ok(())

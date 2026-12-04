@@ -40,6 +40,7 @@ pub(crate) struct VideoView {
     playing: bool,
     last_status_ms: u64,
     shown_ms: Option<u64>,
+    pending_seek: Option<(u64, Instant)>,
     pub(crate) fullscreen: bool,
 }
 
@@ -55,6 +56,7 @@ impl VideoView {
             playing: false,
             last_status_ms: u64::MAX,
             shown_ms: None,
+            pending_seek: None,
             fullscreen: false,
         }
     }
@@ -67,6 +69,18 @@ impl VideoView {
         }
     }
 
+    /// Current picture position (smoothly interpolated while playing).
+    pub(crate) fn position_ms(&self) -> u64 {
+        self.clock()
+    }
+
+    /// Show `position_ms` right away while the Engine seeks.
+    pub(crate) fn jump(&mut self, position_ms: u64) {
+        self.anchor_ms = position_ms;
+        self.anchor_at = Instant::now();
+        self.pending_seek = Some((position_ms, Instant::now()));
+    }
+
     /// Follow the Engine's reported state.
     pub(crate) fn sync(&mut self, video: Option<&Path>, position_ms: u64, playing: bool) {
         let video = video.filter(|p| p.is_file()).map(Path::to_path_buf);
@@ -76,6 +90,12 @@ impl VideoView {
             self.decoder = None;
             self.texture = None;
             self.shown_ms = None;
+        }
+        if let Some((target, at)) = self.pending_seek {
+            if target.abs_diff(position_ms) > 1_500 && at.elapsed().as_millis() < 4_000 {
+                return; // the Engine has not caught up with the seek yet
+            }
+            self.pending_seek = None;
         }
         if playing != self.playing || position_ms != self.last_status_ms {
             let predicted = self.clock();

@@ -57,6 +57,11 @@ pub(crate) struct PlayerPanel {
     connection_sent: bool,
     queued: std::collections::VecDeque<DesktopPlaybackAction>,
     video_view: crate::video_view::VideoView,
+    /// Live stroke length (the speed bar), percent.
+    stroke_pct: u8,
+    stroke_dirty: bool,
+    /// Seek bar drag position, 0..1.
+    scrub: Option<f32>,
 }
 
 impl PlayerPanel {
@@ -101,6 +106,9 @@ impl PlayerPanel {
             connection_sent: false,
             queued: std::collections::VecDeque::new(),
             video_view: crate::video_view::VideoView::new(),
+            stroke_pct: 100,
+            stroke_dirty: false,
+            scrub: None,
             seek_ms: 0,
             seek_edited: false,
             status: DesktopPlaybackStatus::default(),
@@ -217,6 +225,15 @@ impl PlayerPanel {
                 }
             }
             self.connection_sent = true;
+        }
+        if self.stroke_dirty && self.urgent_pending == 0 {
+            self.stroke_dirty = false;
+            self.send(
+                DesktopPlaybackAction::SetStroke {
+                    percent: self.stroke_pct,
+                },
+                Lane::Urgent,
+            );
         }
         if self.normal_pending == 0 {
             if let Some(action) = self.queued.pop_front() {
@@ -382,21 +399,168 @@ impl PlayerPanel {
         }
     }
 
-    fn speed_slider(&mut self, ui: &mut egui::Ui) {
-        ui.label("Speed");
-        let speed_label = format!("{:.0} mm/s", f32::from(self.max_speed) * 1.25);
-        let slider = ui.add(
-            egui::Slider::new(&mut self.max_speed, 20..=400)
-                .show_value(false)
-                .text(speed_label),
-        );
-        if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
-            self.enqueue(DesktopPlaybackAction::SetLimits {
-                max_speed: self.max_speed,
-                min_pct: self.min_pct,
-                max_pct: self.max_pct,
+    /// Vertical speed bar: top = full stroke, bottom = short and slow. Applied live.
+    fn speed_bar(&mut self, ui: &mut egui::Ui, height: f32) {
+        ui.vertical_centered(|ui| {
+            ui.set_width(56.0);
+            ui.label(egui::RichText::new("Speed").small());
+            ui.spacing_mut().slider_width = (height - 60.0).max(80.0);
+            let bar = ui.add(
+                egui::Slider::new(&mut self.stroke_pct, 10..=100)
+                    .vertical()
+                    .show_value(false),
+            );
+            if bar.changed() {
+                self.stroke_dirty = true;
+            }
+            ui.label(egui::RichText::new(format!("{}%", self.stroke_pct)).strong());
+        });
+    }
+
+    fn toggle_play(&mut self) {
+        if self.status.playing {
+            self.send(DesktopPlaybackAction::Pause, Lane::Urgent);
+        } else {
+            self.enqueue(DesktopPlaybackAction::Play {
+                sync_offset_ms: self.sync_offset_ms,
             });
         }
+    }
+
+    fn seek_to(&mut self, position_ms: u64) {
+        let position_ms = position_ms.min(self.status.duration_ms.saturating_sub(500));
+        self.video_view.jump(position_ms);
+        // Only the newest seek matters.
+        self.queued
+            .retain(|action| !matches!(action, DesktopPlaybackAction::Seek { .. }));
+        self.enqueue(DesktopPlaybackAction::Seek { position_ms });
+    }
+
+    fn seek_by(&mut self, delta_ms: i64) {
+        let now = self.video_view.position_ms() as i64;
+        self.seek_to((now + delta_ms).max(0) as u64);
+    }
+
+    /// YouTube-style controls: seek bar, time, play/pause, ±10 s, fullscreen.
+    fn transport(&mut self, ui: &mut egui::Ui) {
+        let duration = self.status.duration_ms;
+        let position = self.video_view.position_ms().min(duration);
+        // Seek bar.
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 18.0),
+            egui::Sense::click_and_drag(),
+        );
+        let bar = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 6.0));
+        let fraction_at = |x: f32| ((x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+        if let Some(pointer) = response.interact_pointer_pos() {
+            if response.dragged() || response.is_pointer_button_down_on() {
+                self.scrub = Some(fraction_at(pointer.x));
+            }
+        }
+        if (response.drag_stopped() || response.clicked()) && duration > 0 {
+            if let Some(fraction) = self.scrub.take().or_else(|| {
+                response.interact_pointer_pos().map(|p| fraction_at(p.x))
+            }) {
+                self.seek_to((f64::from(fraction) * duration as f64) as u64);
+            }
+        }
+        let shown = match (self.scrub, duration) {
+            (Some(fraction), _) => fraction,
+            (None, 0) => 0.0,
+            (None, d) => position as f32 / d as f32,
+        };
+        let painter = ui.painter();
+        let accent = egui::Color32::from_rgb(230, 60, 60);
+        painter.rect_filled(bar, 3.0, egui::Color32::from_gray(70));
+        painter.rect_filled(
+            egui::Rect::from_min_max(bar.min, egui::pos2(bar.left() + bar.width() * shown, bar.bottom())),
+            3.0,
+            accent,
+        );
+        painter.circle_filled(egui::pos2(bar.left() + bar.width() * shown, bar.center().y), 7.0, accent);
+        if let (Some(hover), true) = (response.hover_pos(), duration > 0) {
+            let at = (f64::from(fraction_at(hover.x)) * duration as f64) as u64;
+            response.on_hover_text_at_pointer(clock_text(at));
+        }
+        // Buttons and time.
+        ui.horizontal(|ui| {
+            let big = |text: &str| egui::RichText::new(text).size(20.0);
+            if ui.button(big("⏪")).on_hover_text("Back 10 s (←)").clicked() {
+                self.seek_by(-10_000);
+            }
+            let play = if self.status.playing { "⏸" } else { "▶" };
+            if ui.button(big(play)).on_hover_text("Play / pause (Space)").clicked() {
+                self.toggle_play();
+            }
+            if ui.button(big("⏩")).on_hover_text("Forward 10 s (→)").clicked() {
+                self.seek_by(10_000);
+            }
+            ui.label(
+                egui::RichText::new(format!("{} / {}", clock_text(position), clock_text(duration)))
+                    .monospace(),
+            );
+            ui.label(
+                egui::RichText::new(format!("−{} left", clock_text(duration.saturating_sub(position))))
+                    .monospace()
+                    .weak(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = if self.video_view.fullscreen { "Exit fullscreen" } else { "⛶ Fullscreen" };
+                if ui.button(label).on_hover_text("F").clicked() {
+                    self.set_fullscreen(ui.ctx(), !self.video_view.fullscreen);
+                }
+            });
+        });
+        self.keys(ui.ctx());
+    }
+
+    fn set_fullscreen(&mut self, context: &egui::Context, on: bool) {
+        self.video_view.fullscreen = on;
+        context.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+    }
+
+    /// Space, ←/→ (10 s), ↑/↓ (speed), F (fullscreen) unless a text box has focus.
+    fn keys(&mut self, context: &egui::Context) {
+        if context.wants_keyboard_input() || !self.status.loaded {
+            return;
+        }
+        let (space, left, right, up, down, f) = context.input(|i| {
+            (
+                i.key_pressed(egui::Key::Space),
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::F),
+            )
+        });
+        if space {
+            self.toggle_play();
+        }
+        if left {
+            self.seek_by(-10_000);
+        }
+        if right {
+            self.seek_by(10_000);
+        }
+        if up || down {
+            let step: i16 = if up { 10 } else { -10 };
+            self.stroke_pct = (i16::from(self.stroke_pct) + step).clamp(10, 100) as u8;
+            self.stroke_dirty = true;
+        }
+        if f {
+            self.set_fullscreen(context, !self.video_view.fullscreen);
+        }
+    }
+
+    /// Video with the speed bar beside it, then the transport controls.
+    fn video_block(&mut self, ui: &mut egui::Ui, height: f32) {
+        let width = ui.available_width() - 64.0;
+        ui.horizontal(|ui| {
+            self.video_view.ui(ui, egui::vec2(width, height));
+            self.speed_bar(ui, height);
+        });
+        self.transport(ui);
     }
 
     fn sync_video(&mut self) {
@@ -413,40 +577,18 @@ impl PlayerPanel {
         self.video_view.fullscreen
     }
 
-    /// Full-window video with a small control row.
+    /// Full-window video with the controls under it.
     pub(crate) fn fullscreen_ui(&mut self, ui: &mut egui::Ui) {
         self.sync_video();
-        let size = ui.available_size() - egui::vec2(0.0, 36.0);
-        self.video_view.ui(ui, size);
-        ui.horizontal(|ui| {
-            if self.status.playing {
-                if ui.button("⏸ Pause").clicked() {
-                    self.send(DesktopPlaybackAction::Pause, Lane::Urgent);
-                }
-            } else if ui.button("▶ Play").clicked() {
-                self.enqueue(DesktopPlaybackAction::Play {
-                    sync_offset_ms: self.sync_offset_ms,
-                });
-            }
-            self.speed_slider(ui);
-            ui.label(egui::RichText::new("Double-click or Esc to leave fullscreen").weak());
-        });
-        if ui.input(|i| i.key_pressed(egui::Key::Space)) {
-            if self.status.playing {
-                self.send(DesktopPlaybackAction::Pause, Lane::Urgent);
-            } else {
-                self.enqueue(DesktopPlaybackAction::Play {
-                    sync_offset_ms: self.sync_offset_ms,
-                });
-            }
-        }
+        let height = ui.available_height() - 64.0;
+        self.video_block(ui, height);
     }
 
     pub(crate) fn ui(&mut self, ui: &mut egui::Ui, consent: &Path, project: Option<&ProjectId>) {
         self.sync_video();
-        let width = ui.available_width();
+        let width = ui.available_width() - 64.0;
         let height = (width * 9.0 / 16.0).min(ui.available_height() * 0.62).max(160.0);
-        self.video_view.ui(ui, egui::vec2(width, height));
+        self.video_block(ui, height);
         ui.small("Double-click the video for fullscreen. Drop files here, or open them from Library → Videos.");
         for file in ui.input(|input| input.raw.dropped_files.clone()) {
             if let Some(path) = file.path {
@@ -573,8 +715,7 @@ impl PlayerPanel {
             }
             ui.checkbox(&mut self.auto_enable, "Turn on automatically")
                 .on_hover_text("Enable the Handy whenever a video with a script opens");
-            ui.separator();
-            self.speed_slider(ui);
+
             let state = if self.status.playing {
                 "Playing"
             } else if self.status.assistant_grant.is_some() {
@@ -778,6 +919,17 @@ fn worker(
     }
 }
 
+/// 1:05 or 1:02:03.
+fn clock_text(ms: u64) -> String {
+    let seconds = ms / 1000;
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -815,6 +967,9 @@ mod tests {
             connection_sent: true,
             queued: std::collections::VecDeque::new(),
             video_view: crate::video_view::VideoView::new(),
+            stroke_pct: 100,
+            stroke_dirty: false,
+            scrub: None,
         };
 
         panel.send(DesktopPlaybackAction::Pause, Lane::Urgent);

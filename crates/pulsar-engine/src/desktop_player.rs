@@ -367,6 +367,7 @@ struct Player {
     armed_until: Option<Instant>,
     last_device_check: Instant,
     connection_key: Option<String>,
+    stroke_pct: u8,
     playing: bool,
     max_speed: u16,
     min_pct: u8,
@@ -395,6 +396,7 @@ impl Default for Player {
             armed_until: None,
             last_device_check: Instant::now(),
             connection_key: None,
+            stroke_pct: 100,
             playing: false,
             max_speed: 400,
             min_pct: 0,
@@ -710,6 +712,8 @@ impl Player {
         hsp.ensure_hsp_mode()?;
         hsp.stop()?;
         let _ = hsp.user_offset_ms();
+        let (low, high) = stroke_window(self.stroke_pct);
+        hsp.set_stroke(low, high)?;
         ensure!(
             shared.epoch.load(Ordering::SeqCst) == epoch,
             "enable cancelled"
@@ -812,6 +816,13 @@ impl Player {
             }
             Action::ConfirmMediaReview { review } => {
                 self.confirm_media_review(review, shared, epoch, directory)?;
+            }
+            Action::SetStroke { percent } => {
+                self.stroke_pct = percent;
+                if let Some(hsp) = self.hsp.as_mut() {
+                    let (low, high) = stroke_window(percent);
+                    hsp.set_stroke(low, high)?;
+                }
             }
             Action::SetLimits {
                 max_speed,
@@ -1132,6 +1143,12 @@ fn run(shared: Arc<Shared>, directory: PathBuf) {
         thread::sleep(Duration::from_millis(10));
     }
     player.close();
+}
+
+/// A stroke window of `percent` of the full stroke, centred on the middle.
+fn stroke_window(percent: u8) -> (f64, f64) {
+    let span = f64::from(percent.clamp(10, 100)) / 100.0;
+    ((1.0 - span) / 2.0, (1.0 + span) / 2.0)
 }
 
 #[cfg(test)]

@@ -37,6 +37,11 @@ pub enum DesktopPlaybackAction {
     SetHandyConnection {
         connection_key: HandyConnectionKey,
     },
+    /// Device stroke length in percent (10–100). Applied by the Handy firmware at once,
+    /// so it works as an instant intensity/speed control during playback.
+    SetStroke {
+        percent: u8,
+    },
     /// Change speed and stroke range while enabled or playing.
     SetLimits {
         max_speed: u16,
@@ -192,6 +197,9 @@ impl DesktopPlaybackAction {
                     max_pct: *max_pct,
                 }
                 .validate()?;
+            }
+            Self::SetStroke { percent } if !(10..=100).contains(percent) => {
+                return Err(ProtocolError::invalid("stroke must be between 10% and 100%"));
             }
             Self::SetHandyConnection { connection_key } => {
                 HandyConnectionKey::new(connection_key.expose())?;
