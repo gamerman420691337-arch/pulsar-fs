@@ -1568,9 +1568,10 @@ impl eframe::App for PulsarDesktop {
                         (self.reference_panel.busy(), "Reference set running"),
                         (self.browser_live_panel.busy(), "Browser capture running"),
                     ];
+                    let library_job = self.library_home.job_label();
                     match jobs.iter().find(|(active, _)| *active) {
                         Some((_, label)) => {
-                            ui.label(*label);
+                            ui.label(library_job.as_deref().filter(|_| !self.busy).unwrap_or(label));
                             ui.spinner();
                         }
                         None => {
