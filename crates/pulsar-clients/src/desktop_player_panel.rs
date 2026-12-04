@@ -62,6 +62,8 @@ pub(crate) struct PlayerPanel {
     stroke_dirty: bool,
     /// Seek bar drag position, 0..1.
     scrub: Option<f32>,
+    /// A file chooser that is open: (is_script, result).
+    picking: Option<mpsc::Receiver<(bool, Option<PathBuf>)>>,
 }
 
 impl PlayerPanel {
@@ -109,6 +111,7 @@ impl PlayerPanel {
             stroke_pct: 100,
             stroke_dirty: false,
             scrub: None,
+            picking: None,
             seek_ms: 0,
             seek_edited: false,
             status: DesktopPlaybackStatus::default(),
@@ -399,6 +402,40 @@ impl PlayerPanel {
         }
     }
 
+    /// Open the system file chooser for a video (or a funscript) without blocking the UI.
+    fn pick(&mut self, script: bool) {
+        let (tx, rx) = mpsc::channel();
+        let start = PathBuf::from(self.video.trim())
+            .parent()
+            .filter(|dir| dir.is_dir())
+            .map(Path::to_path_buf);
+        std::thread::spawn(move || {
+            let _ = tx.send((script, choose_file(script, start.as_deref())));
+        });
+        self.picking = Some(rx);
+    }
+
+    /// A chosen video plays straight away (with the funscript beside it, if any).
+    fn poll_picker(&mut self) {
+        let Some(rx) = &self.picking else { return };
+        let Ok((script, chosen)) = rx.try_recv() else { return };
+        self.picking = None;
+        let Some(path) = chosen else { return };
+        if script {
+            self.script = path.display().to_string();
+            self.auto_script = false;
+            let video = PathBuf::from(self.video.trim());
+            if video.is_file() {
+                self.play_files(&video, Some(&path));
+            }
+        } else {
+            self.video = path.display().to_string();
+            let beside = adjacent_script(&self.video);
+            let script = (!beside.is_empty() && Path::new(&beside).is_file()).then(|| PathBuf::from(&beside));
+            self.play_files(&path, script.as_deref());
+        }
+    }
+
     /// Vertical speed bar: top = full stroke, bottom = short and slow. Applied live.
     fn speed_bar(&mut self, ui: &mut egui::Ui, height: f32) {
         ui.vertical_centered(|ui| {
@@ -607,8 +644,9 @@ impl PlayerPanel {
                 }
             }
         }
+        self.poll_picker();
         egui::Grid::new("desktop-player-files")
-            .num_columns(2)
+            .num_columns(3)
             .spacing([12.0, 8.0])
             .show(ui, |ui| {
                 ui.label("Local video");
@@ -623,6 +661,12 @@ impl PlayerPanel {
                 {
                     self.script = adjacent_script(&self.video);
                 }
+                if ui
+                    .add_enabled(self.picking.is_none(), egui::Button::new("📂 Browse…"))
+                    .clicked()
+                {
+                    self.pick(false);
+                }
                 ui.end_row();
                 ui.label("Funscript");
                 if ui
@@ -634,6 +678,12 @@ impl PlayerPanel {
                     .changed()
                 {
                     self.auto_script = self.script.trim().is_empty();
+                }
+                if ui
+                    .add_enabled(self.picking.is_none(), egui::Button::new("📂 Browse…"))
+                    .clicked()
+                {
+                    self.pick(true);
                 }
                 ui.end_row();
             });
@@ -919,6 +969,36 @@ fn worker(
     }
 }
 
+/// Ask the desktop (zenity, else kdialog) for a video or funscript file.
+fn choose_file(script: bool, start: Option<&Path>) -> Option<PathBuf> {
+    let (title, patterns) = if script {
+        ("Choose a funscript", "*.funscript *.json")
+    } else {
+        ("Choose a video", "*.mp4 *.mkv *.webm *.mov *.avi *.m4v *.wmv *.flv *.ts")
+    };
+    let mut zenity = std::process::Command::new("zenity");
+    zenity
+        .arg("--file-selection")
+        .arg(format!("--title={title}"))
+        .arg(format!("--file-filter={title} | {patterns}"))
+        .arg("--file-filter=All files | *");
+    if let Some(dir) = start {
+        zenity.arg(format!("--filename={}/", dir.display()));
+    }
+    let mut kdialog = std::process::Command::new("kdialog");
+    kdialog
+        .arg("--getopenfilename")
+        .arg(start.unwrap_or(Path::new(".")))
+        .arg(format!("{patterns}|{title}"));
+    for mut command in [zenity, kdialog] {
+        if let Ok(output) = command.stderr(std::process::Stdio::null()).output() {
+            let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            return (output.status.success() && !chosen.is_empty()).then(|| PathBuf::from(chosen));
+        }
+    }
+    None
+}
+
 /// 1:05 or 1:02:03.
 fn clock_text(ms: u64) -> String {
     let seconds = ms / 1000;
@@ -970,6 +1050,7 @@ mod tests {
             stroke_pct: 100,
             stroke_dirty: false,
             scrub: None,
+            picking: None,
         };
 
         panel.send(DesktopPlaybackAction::Pause, Lane::Urgent);
