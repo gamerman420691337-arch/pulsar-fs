@@ -124,10 +124,9 @@ impl DesktopPlaybackAction {
                 min_pct,
                 max_pct,
             } => {
-                if !(1..=300).contains(max_speed)
+                if !(1..=400).contains(max_speed)
                     || min_pct >= max_pct
                     || *max_pct > 100
-                    || max_pct - min_pct > 70
                 {
                     return Err(ProtocolError::invalid(
                         "player limits require speed 1–300 and a range no wider than 70%",
