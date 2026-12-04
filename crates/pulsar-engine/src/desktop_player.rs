@@ -109,10 +109,10 @@ impl Shared {
             .assistant_grant
             .as_ref()
             .map(|grant| grant.id.clone());
-        status.connected = player.hsp.is_some();
+        status.connected = player.device_on();
         status.playing = player.playing;
         status.presentation_playing =
-            player.playing && player.raw.is_empty() && player.hsp.is_none();
+            player.playing && player.raw.is_empty() && !player.device_on();
         status.expires_in_ms = player.armed_until.map_or(0, |t| {
             t.saturating_duration_since(Instant::now()).as_millis() as u64
         });
@@ -368,6 +368,10 @@ struct Player {
     last_device_check: Instant,
     connection_key: Option<String>,
     stroke_pct: u8,
+    /// Direct Bluetooth link (preferred over the cloud when found).
+    ble: Option<crate::desktop_ble::BleLink>,
+    ble_on: bool,
+    last_ble_sync: Instant,
     playing: bool,
     max_speed: u16,
     min_pct: u8,
@@ -397,6 +401,9 @@ impl Default for Player {
             last_device_check: Instant::now(),
             connection_key: None,
             stroke_pct: 100,
+            ble: None,
+            ble_on: false,
+            last_ble_sync: Instant::now(),
             playing: false,
             max_speed: 400,
             min_pct: 0,
@@ -406,10 +413,23 @@ impl Default for Player {
     }
 }
 impl Player {
+    /// A Handy is enabled, over the cloud or Bluetooth.
+    fn device_on(&self) -> bool {
+        self.hsp.is_some() || (self.ble_on && self.ble.as_ref().is_some_and(|b| b.connected()))
+    }
+
     fn stop(&mut self, disarm: bool) -> Result<()> {
         self.cancel_media_review();
         self.playing = false;
         self.stream = None;
+        if let Some(ble) = &self.ble {
+            if self.ble_on {
+                ble.stop();
+            }
+        }
+        if disarm {
+            self.ble_on = false;
+        }
         let video = self.mpv.as_mut().map(|m| m.pause(true)).transpose();
         let device = self.hsp.as_mut().map(|h| h.stop()).transpose();
         if disarm {
@@ -459,7 +479,7 @@ impl Player {
     }
     fn end_ms(&self) -> u64 {
         let end = self.points.last().map_or(0, |p| u64::from(p.0));
-        if self.hsp.is_some() {
+        if self.device_on() {
             end + self.sync_offset_ms.max(0) as u64
         } else {
             end
@@ -486,6 +506,14 @@ impl Player {
         }
         let position = mpv.state()?.position_ms;
         ensure!(position < end, "seek before the end of playback");
+        if self.ble_on {
+            let ble = self.ble.as_ref().filter(|b| b.connected()).context("Handy Bluetooth disconnected; enable again")?;
+            mpv.pause(false)?;
+            ble.play(self.points.clone(), position as i64 - i64::from(self.sync_offset_ms));
+            self.last_ble_sync = Instant::now();
+            self.playing = true;
+            return Ok(());
+        }
         if let Some(hsp) = self.hsp.as_mut() {
             shared.check_device_session(epoch, self.armed_until, Instant::now())?;
             ensure!(hsp.connected()?, "Handy disconnected; enable again");
@@ -691,6 +719,23 @@ impl Player {
             self.mpv.is_some() && self.points.len() >= 2,
             "Open a video and script first"
         );
+        if !self.ble.as_ref().is_some_and(|b| b.connected()) && std::env::var_os("PULSAR_NO_BLUETOOTH").is_none() {
+            self.ble = crate::desktop_ble::BleLink::connect(Duration::from_secs(4)).ok();
+        }
+        if let Some(ble) = self.ble.as_ref().filter(|b| b.connected()) {
+            ensure!(shared.epoch.load(Ordering::SeqCst) == epoch, "enable cancelled");
+            let (low, high) = stroke_window(self.stroke_pct);
+            ble.set_stroke(low, high);
+            self.max_speed = max_speed;
+            self.min_pct = min_pct;
+            self.max_pct = max_pct;
+            self.points();
+            self.hsp = None;
+            self.ble_on = true;
+            self.last_device_check = Instant::now();
+            self.armed_until = Some(self.last_device_check + SESSION_LIFETIME);
+            return Ok(());
+        }
         let api = std::env::var("HANDY_API_KEY")
             .ok()
             .or_else(|| option_env!("PULSAR_HANDY_APP_KEY").map(str::to_string))
@@ -819,6 +864,10 @@ impl Player {
             }
             Action::SetStroke { percent } => {
                 self.stroke_pct = percent;
+                if let Some(ble) = self.ble.as_ref().filter(|_| self.ble_on) {
+                    let (low, high) = stroke_window(percent);
+                    ble.set_stroke(low, high);
+                }
                 if let Some(hsp) = self.hsp.as_mut() {
                     let (low, high) = stroke_window(percent);
                     hsp.set_stroke(low, high)?;
@@ -903,7 +952,7 @@ impl Player {
             }
             Action::PausePresentation => {
                 self.cancel_media_review();
-                if self.raw.is_empty() && self.hsp.is_none() {
+                if self.raw.is_empty() && !self.device_on() {
                     self.stop(false)?;
                 }
             }
@@ -957,7 +1006,7 @@ impl Player {
                     review_now_ns()?,
                 )
                 .map_err(|refusal| refusal.error())?;
-            ensure!(self.hsp.is_some(), "Handy is disconnected");
+            ensure!(self.device_on(), "Handy is disconnected");
             shared.check_device_session(epoch, self.armed_until, Instant::now())?;
         }
         Ok(())
@@ -978,6 +1027,14 @@ impl Player {
         if let Some(grant) = &self.assistant_grant {
             grant.consent.check()?;
         }
+        if self.ble_on && self.last_device_check.elapsed() >= DEVICE_CHECK_INTERVAL {
+            ensure!(
+                self.ble.as_ref().is_some_and(|b| b.connected()),
+                "Handy Bluetooth disconnected; enable again"
+            );
+            self.last_device_check = Instant::now();
+            self.armed_until = Some(self.last_device_check + SESSION_LIFETIME);
+        }
         if self.last_device_check.elapsed() >= DEVICE_CHECK_INTERVAL {
             if let Some(hsp) = self.hsp.as_mut() {
                 ensure!(hsp.connected()?, "Handy disconnected; enable again");
@@ -996,6 +1053,13 @@ impl Player {
         if self.playing && (state.eof || state.paused) {
             self.stop(false)?;
             return Ok((state.position_ms, state.duration_ms, false));
+        }
+        if self.playing && self.ble_on && self.last_ble_sync.elapsed() >= Duration::from_secs(1) {
+            self.last_ble_sync = Instant::now();
+            let script_ms = state.position_ms as i64 - i64::from(self.sync_offset_ms);
+            if let Some(ble) = &self.ble {
+                ble.sync(script_ms);
+            }
         }
         if self.playing {
             if let (Some(stream), Some(hsp)) = (self.stream.as_mut(), self.hsp.as_mut()) {
@@ -1066,7 +1130,7 @@ fn run(shared: Arc<Shared>, directory: PathBuf) {
             let result = player.apply(action, &shared, generation, &directory);
             let message = match result {
                 Ok(()) => if player.playing {
-                    if player.hsp.is_some() {
+                    if player.device_on() {
                         "Playing video and script"
                     } else {
                         "Playing video"
@@ -1105,7 +1169,7 @@ fn run(shared: Arc<Shared>, directory: PathBuf) {
                             duration.max(player.points.last().map_or(0, |p| p.0 as u64));
                         status.playing = playing;
                         status.presentation_playing =
-                            playing && player.raw.is_empty() && player.hsp.is_none();
+                            playing && player.raw.is_empty() && !player.device_on();
                         if was_playing && !playing {
                             status.message = "Playback paused or finished".into();
                         }
@@ -1135,7 +1199,7 @@ fn run(shared: Arc<Shared>, directory: PathBuf) {
                 .assistant_grant
                 .as_ref()
                 .map(|grant| grant.id.clone());
-            status.connected = player.hsp.is_some();
+            status.connected = player.device_on();
             status.expires_in_ms = player.armed_until.map_or(0, |t| {
                 t.saturating_duration_since(Instant::now()).as_millis() as u64
             });

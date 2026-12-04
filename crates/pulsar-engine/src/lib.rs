@@ -29,6 +29,7 @@ pub use runtime_install::{
     RuntimeArchiveStageInspection, RuntimeStageInspection, RuntimeStageState, RuntimeUpdateReport,
 };
 mod authority;
+mod desktop_ble;
 mod desktop_hsp;
 mod desktop_mpv;
 mod desktop_player;
