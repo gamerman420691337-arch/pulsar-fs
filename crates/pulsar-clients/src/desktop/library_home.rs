@@ -445,10 +445,17 @@ fn scan_folder(folder: &Path, depth: usize, items: &mut Vec<Item>) {
     }
 }
 
+fn is_web_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
 fn fetch_stash(endpoint: &str) -> Result<Vec<Item>, String> {
+    if !is_web_url(endpoint) {
+        return Err("The Stash address must start with http:// or https://".into());
+    }
     let query = r#"{"query":"{findScenes(filter:{per_page:-1,sort:\"title\",direction:ASC}){scenes{title interactive files{path} paths{screenshot}}}}"}"#;
     let output = Command::new("curl")
-        .args(["-s", "-m", "30", "-H", "Content-Type: application/json", "--data-binary", query, endpoint])
+        .args(["-s", "-m", "30", "-H", "Content-Type: application/json", "--data-binary", query, "--", endpoint])
         .output()
         .map_err(|e| format!("Could not run curl to reach Stash: {e}"))?;
     if !output.status.success() {
@@ -487,12 +494,14 @@ fn make_thumbnail(video: &Path, url: Option<&str>) -> Option<egui::ColorImage> {
     let file = dir.join(format!("{:x}.jpg", key));
     if !file.is_file() {
         let ok = match url {
-            Some(url) => Command::new("curl")
+            Some(url) if is_web_url(url) => Command::new("curl")
                 .args(["-s", "-f", "-m", "20", "-o"])
                 .arg(&file)
+                .arg("--")
                 .arg(url)
                 .status()
                 .is_ok_and(|s| s.success()),
+            Some(_) => false,
             None => Command::new("ffmpeg")
                 .args(["-hide_banner", "-loglevel", "error", "-y", "-ss", "8", "-i"])
                 .arg(video)
