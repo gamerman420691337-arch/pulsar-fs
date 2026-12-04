@@ -234,6 +234,40 @@ impl PlayerPanel {
         }
     }
 
+    /// Open a video (with its script, if any) and start playing at once.
+    pub(crate) fn play_files(&mut self, video: &Path, script: Option<&Path>) {
+        self.error = None;
+        self.video = video.display().to_string();
+        match script {
+            Some(script) => {
+                self.script = script.display().to_string();
+                self.auto_script = false;
+                self.send(
+                    DesktopPlaybackAction::Open {
+                        video: video.to_path_buf(),
+                        script: script.to_path_buf(),
+                    },
+                    Lane::Normal,
+                );
+            }
+            None => {
+                self.script.clear();
+                self.send(
+                    DesktopPlaybackAction::OpenMedia {
+                        video: video.to_path_buf(),
+                    },
+                    Lane::Normal,
+                );
+            }
+        }
+        self.send(
+            DesktopPlaybackAction::Play {
+                sync_offset_ms: self.sync_offset_ms,
+            },
+            Lane::Normal,
+        );
+    }
+
     fn open(&mut self) {
         if self.auto_script || self.script.trim().is_empty() {
             self.script = adjacent_script(&self.video);

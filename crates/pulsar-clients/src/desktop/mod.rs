@@ -23,6 +23,7 @@ use std::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tab {
+    Home,
     Player,
     Studio,
     Cinema,
@@ -66,8 +67,9 @@ impl View {
     fn pages(self) -> &'static [(Tab, &'static str)] {
         match self {
             View::Library => &[
-                (Tab::Library, "Folders"),
-                (Tab::Stash, "Stash"),
+                (Tab::Home, "Videos"),
+                (Tab::Library, "Batch jobs"),
+                (Tab::Stash, "Stash publishing"),
                 (Tab::Portable, "Projects"),
             ],
             View::Watch => &[
@@ -124,6 +126,7 @@ impl GeneratorInputMode {
 }
 
 mod generator_ui;
+mod library_home;
 mod panels_ui;
 mod rpc;
 mod stash_ui;
@@ -276,6 +279,7 @@ pub struct PulsarDesktop {
     pub(super) stash_tag_resume_request: String,
     pub(super) stash_tag: Option<StashTagReceipt>,
     pub(super) library_panel: crate::library_panel::LibraryPanel,
+    pub(super) library_home: library_home::LibraryHome,
     pub(super) reference_panel: crate::reference_panel::ReferencePanel,
     pub(super) batch_endpoint: PathBuf,
     pub(super) batch_bootstrap: PathBuf,
@@ -473,7 +477,7 @@ impl PulsarDesktop {
             sender,
             receiver,
             busy: false,
-            tab: Tab::Player,
+            tab: Tab::Home,
             browser_live_panel,
             browser_close_pending: false,
             project: None,
@@ -502,6 +506,7 @@ impl PulsarDesktop {
             stash_tag_request: String::new(),
             stash_tag_resume_request: String::new(),
             stash_tag: None,
+            library_home: library_home::LibraryHome::new(),
             library_panel: crate::library_panel::LibraryPanel::new(
                 batch_endpoint.clone(),
                 batch_bootstrap.clone(),
@@ -1409,6 +1414,7 @@ impl eframe::App for PulsarDesktop {
         if self.browser_live_panel.busy() || self.reference_panel.busy() {
             context.request_repaint_after(Duration::from_millis(50));
         }
+        self.library_home.poll(context);
         self.library_panel.poll();
         if self.library_panel.busy() {
             context.request_repaint_after(Duration::from_millis(50));
@@ -1493,11 +1499,6 @@ impl eframe::App for PulsarDesktop {
                     ui.label(RichText::new("Development build").weak());
                 });
             });
-            ui.horizontal(|ui| {
-                for (page, label) in view.pages() {
-                    ui.selectable_value(&mut self.tab, *page, *label);
-                }
-            });
         });
         egui::TopBottomPanel::bottom("pulsar-status").show(context, |ui| {
             if let Some(warning) = &self.startup_warning {
@@ -1522,6 +1523,7 @@ impl eframe::App for PulsarDesktop {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let jobs = [
                         (self.busy, "Engine working"),
+                        (self.library_home.busy(), "Loading library"),
                         (self.library_panel.busy(), "Library batch running"),
                         (self.desktop_player.busy(), "Player busy"),
                         (self.reference_panel.busy(), "Reference set running"),
@@ -1540,17 +1542,29 @@ impl eframe::App for PulsarDesktop {
             });
         });
         let editing = matches!(view, View::Watch | View::Create) && self.tab != Tab::Player;
-        if editing || view == View::Library {
-            egui::SidePanel::left("pulsar-project")
-                .default_width(245.0)
-                .min_width(200.0)
-                .resizable(true)
-                .show(context, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::SidePanel::left("pulsar-project")
+            .default_width(if editing { 245.0 } else { 170.0 })
+            .min_width(150.0)
+            .resizable(true)
+            .show(context, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.add_space(6.0);
+                    for (page, label) in view.pages() {
+                        let selected = self.tab == *page;
+                        let text = RichText::new(*label).size(15.0);
+                        if ui
+                            .add_sized([ui.available_width(), 30.0], egui::SelectableLabel::new(selected, text))
+                            .clicked()
+                        {
+                            self.tab = *page;
+                        }
+                    }
+                    if editing {
+                        ui.separator();
                         self.project_panel(ui);
-                    });
+                    }
                 });
-        }
+            });
         let show_timeline = editing || self.tab == Tab::References;
         egui::TopBottomPanel::bottom("pulsar-timeline")
             .resizable(true)
@@ -1569,6 +1583,12 @@ impl eframe::App for PulsarDesktop {
                 }
             });
         egui::CentralPanel::default().show(context, |ui| match self.tab {
+            Tab::Home => {
+                if let Some(library_home::LibraryAction::Play { video, script }) = self.library_home.ui(ui) {
+                    self.desktop_player.play_files(&video, script.as_deref());
+                    self.tab = Tab::Player;
+                }
+            }
             Tab::Player => {
                 self.desktop_player.ui(
                     ui,
