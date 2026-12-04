@@ -366,6 +366,7 @@ struct Player {
     limits_applied: bool,
     armed_until: Option<Instant>,
     last_device_check: Instant,
+    connection_key: Option<String>,
     playing: bool,
     max_speed: u16,
     min_pct: u8,
@@ -393,6 +394,7 @@ impl Default for Player {
             limits_applied: false,
             armed_until: None,
             last_device_check: Instant::now(),
+            connection_key: None,
             playing: false,
             max_speed: 400,
             min_pct: 0,
@@ -430,6 +432,19 @@ impl Player {
         self.points = Arc::new(Vec::new());
         self.limits_applied = false;
     }
+    /// Close the current video but keep the Handy enabled and connected.
+    fn close_media(&mut self) {
+        let _ = self.stop(false);
+        if let Some(mut mpv) = self.mpv.take() {
+            mpv.close();
+        }
+        self.reviewed_media = None;
+        self.active_media_consent = None;
+        self.raw.clear();
+        self.points = Arc::new(Vec::new());
+        self.limits_applied = false;
+    }
+
     fn points(&mut self) {
         let (points, limits_applied) = build_points(
             &self.raw,
@@ -675,9 +690,14 @@ impl Player {
             "Open a video and script first"
         );
         let api = std::env::var("HANDY_API_KEY")
-            .context("Start Pulsar with secrets run: HANDY_API_KEY missing")?;
-        let connection = std::env::var("HANDY_CONNECTION_KEY")
-            .context("Start Pulsar with secrets run: HANDY_CONNECTION_KEY missing")?;
+            .ok()
+            .or_else(|| option_env!("PULSAR_HANDY_APP_KEY").map(str::to_string))
+            .context("This Pulsar build has no Handy application key (HANDY_API_KEY)")?;
+        let connection = self
+            .connection_key
+            .clone()
+            .or_else(|| std::env::var("HANDY_CONNECTION_KEY").ok())
+            .context("Add your Handy connection key in Settings → General")?;
         ensure!(
             !api.trim().is_empty() && !connection.trim().is_empty(),
             "Handy credential references are empty"
@@ -713,7 +733,8 @@ impl Player {
     ) -> Result<()> {
         match action {
             Action::Open { video, script } => {
-                self.close();
+                // Keep the Handy enabled across videos: one click plays the next one.
+                self.close_media();
                 let meta = std::fs::metadata(&script).context("Script file unavailable")?;
                 ensure!(
                     meta.is_file() && meta.len() <= 32 * 1024 * 1024,
@@ -791,6 +812,24 @@ impl Player {
             }
             Action::ConfirmMediaReview { review } => {
                 self.confirm_media_review(review, shared, epoch, directory)?;
+            }
+            Action::SetLimits {
+                max_speed,
+                min_pct,
+                max_pct,
+            } => {
+                self.max_speed = max_speed;
+                self.min_pct = min_pct;
+                self.max_pct = max_pct;
+                self.points();
+                if self.playing {
+                    // Restart the device stream from the current position with the new limits.
+                    self.stop(false)?;
+                    self.play(shared, epoch)?;
+                }
+            }
+            Action::SetHandyConnection { connection_key } => {
+                self.connection_key = Some(connection_key.expose().to_string());
             }
             Action::Arm {
                 enabled,
@@ -932,6 +971,11 @@ impl Player {
             if let Some(hsp) = self.hsp.as_mut() {
                 ensure!(hsp.connected()?, "Handy disconnected; enable again");
                 self.last_device_check = Instant::now();
+                // Keep an enabled session alive while the device stays connected; the
+                // controller heartbeat still stops motion if the app goes away.
+                if self.armed_until.is_some() {
+                    self.armed_until = Some(self.last_device_check + SESSION_LIFETIME);
+                }
             }
         }
         let Some(mpv) = self.mpv.as_mut() else {

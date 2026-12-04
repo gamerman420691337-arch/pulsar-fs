@@ -31,6 +31,7 @@ struct Item {
 }
 
 enum Message {
+    Folder(Option<PathBuf>),
     Items(Source, Result<Vec<Item>, String>),
     Thumb(PathBuf, Option<egui::ColorImage>),
 }
@@ -44,6 +45,10 @@ pub(crate) enum LibraryAction {
 struct Saved {
     folders: Vec<PathBuf>,
     stash_endpoint: Option<String>,
+    #[serde(default)]
+    advanced: bool,
+    #[serde(default)]
+    welcomed: bool,
 }
 
 pub(crate) struct LibraryHome {
@@ -63,6 +68,9 @@ pub(crate) struct LibraryHome {
     thumbs: HashMap<PathBuf, egui::TextureHandle>,
     thumb_requested: HashSet<PathBuf>,
     loaded_once: bool,
+    picking: bool,
+    advanced: bool,
+    welcomed: bool,
 }
 
 impl LibraryHome {
@@ -105,11 +113,60 @@ impl LibraryHome {
             thumbs: HashMap::new(),
             thumb_requested: HashSet::new(),
             loaded_once: false,
+            picking: false,
+            advanced: saved.advanced,
+            welcomed: saved.welcomed,
         }
     }
 
     pub(crate) fn busy(&self) -> bool {
         !self.loading.is_empty()
+    }
+
+    pub(crate) fn advanced(&self) -> bool {
+        self.advanced
+    }
+
+    pub(crate) fn set_advanced(&mut self, advanced: bool) {
+        self.advanced = advanced;
+        self.save();
+    }
+
+    pub(crate) fn welcomed(&self) -> bool {
+        self.welcomed
+    }
+
+    pub(crate) fn set_welcomed(&mut self) {
+        self.welcomed = true;
+        self.save();
+    }
+
+    pub(crate) fn folders(&self) -> &[PathBuf] {
+        &self.folders
+    }
+
+    pub(crate) fn stash_scene_count(&self) -> Option<usize> {
+        (!self.stash.is_empty()).then_some(self.stash.len())
+    }
+
+    pub(crate) fn stash_endpoint(&self) -> &str {
+        &self.stash_endpoint
+    }
+
+    /// Open the system folder chooser; the chosen folder is added when it returns.
+    pub(crate) fn pick_folder(&mut self) {
+        if self.picking {
+            return;
+        }
+        self.picking = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(Message::Folder(choose_folder()));
+        });
+    }
+
+    pub(crate) fn picking(&self) -> bool {
+        self.picking
     }
 
     pub(crate) fn poll(&mut self, context: &egui::Context) {
@@ -123,6 +180,12 @@ impl LibraryHome {
         }
         while let Ok(message) = self.rx.try_recv() {
             match message {
+                Message::Folder(folder) => {
+                    self.picking = false;
+                    if let Some(folder) = folder {
+                        self.add_folder(folder);
+                    }
+                }
                 Message::Items(source, result) => {
                     self.loading.remove(&(source as u8));
                     match result {
@@ -154,6 +217,8 @@ impl LibraryHome {
         let saved = Saved {
             folders: self.folders.clone(),
             stash_endpoint: Some(self.stash_endpoint.clone()),
+            advanced: self.advanced,
+            welcomed: self.welcomed,
         };
         let path = config_path();
         if let Some(parent) = path.parent() {
@@ -227,7 +292,10 @@ impl LibraryHome {
         match self.source {
             Source::Local => {
                 ui.horizontal(|ui| {
-                    ui.label("Add a folder:");
+                    if ui.add_enabled(!self.picking, egui::Button::new("📁 Choose folder…")).clicked() {
+                        self.pick_folder();
+                    }
+                    ui.label("or paste a path:");
                     let field = ui.add(
                         egui::TextEdit::singleline(&mut self.folder_input)
                             .hint_text("paste a folder path, or drop a folder on this window")
@@ -380,6 +448,21 @@ impl LibraryHome {
         let response = response.on_hover_text(item.video.display().to_string());
         response.clicked() && !item.missing
     }
+}
+
+/// Ask the desktop for a folder with zenity or kdialog. None if cancelled or unavailable.
+fn choose_folder() -> Option<PathBuf> {
+    let attempts: [(&str, &[&str]); 2] = [
+        ("zenity", &["--file-selection", "--directory", "--title=Choose your videos folder"]),
+        ("kdialog", &["--getexistingdirectory", "."]),
+    ];
+    for (program, args) in attempts {
+        if let Ok(output) = Command::new(program).args(args).stderr(std::process::Stdio::null()).output() {
+            let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            return (output.status.success() && !chosen.is_empty()).then(|| PathBuf::from(chosen));
+        }
+    }
+    None
 }
 
 fn config_path() -> PathBuf {

@@ -3,9 +3,46 @@ use crate::*;
 
 pub const DESKTOP_SYNC_OFFSET_LIMIT_MS: i16 = 2_000;
 
+/// A Handy connection key. Debug output is redacted so it never reaches logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HandyConnectionKey(String);
+
+impl HandyConnectionKey {
+    pub fn new(key: &str) -> Result<Self, ProtocolError> {
+        let key = key.trim();
+        if key.is_empty() || key.len() > 64 || !key.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(ProtocolError::invalid(
+                "The Handy connection key should be letters and numbers, as shown in the Handy app",
+            ));
+        }
+        Ok(Self(key.to_string()))
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for HandyConnectionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HandyConnectionKey(redacted)")
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DesktopPlaybackAction {
+    /// Use this Handy connection key for later Arm requests (instead of the environment).
+    SetHandyConnection {
+        connection_key: HandyConnectionKey,
+    },
+    /// Change speed and stroke range while enabled or playing.
+    SetLimits {
+        max_speed: u16,
+        min_pct: u8,
+        max_pct: u8,
+    },
     Open {
         video: PathBuf,
         script: PathBuf,
@@ -129,7 +166,7 @@ impl DesktopPlaybackAction {
                     || *max_pct > 100
                 {
                     return Err(ProtocolError::invalid(
-                        "player limits require speed 1–300 and a range no wider than 70%",
+                        "Speed must be between 1 and 400, and the stroke range must go from low to high",
                     ));
                 }
             }
@@ -142,6 +179,22 @@ impl DesktopPlaybackAction {
                 return Err(ProtocolError::invalid(
                     "player sync offset must be within ±2000 ms",
                 ));
+            }
+            Self::SetLimits {
+                max_speed,
+                min_pct,
+                max_pct,
+            } => {
+                Self::Arm {
+                    enabled: true,
+                    max_speed: *max_speed,
+                    min_pct: *min_pct,
+                    max_pct: *max_pct,
+                }
+                .validate()?;
+            }
+            Self::SetHandyConnection { connection_key } => {
+                HandyConnectionKey::new(connection_key.expose())?;
             }
             _ => {}
         }

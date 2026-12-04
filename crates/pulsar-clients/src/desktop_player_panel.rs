@@ -51,6 +51,11 @@ pub(crate) struct PlayerPanel {
     next_id: u64,
     applied_id: u64,
     last_poll: Instant,
+    /// Turn the Handy on automatically when a video with a script opens.
+    pub(crate) auto_enable: bool,
+    connection_key: Option<String>,
+    connection_sent: bool,
+    queued: std::collections::VecDeque<DesktopPlaybackAction>,
 }
 
 impl PlayerPanel {
@@ -90,6 +95,10 @@ impl PlayerPanel {
             min_pct: 0,
             max_pct: 100,
             sync_offset_ms: 0,
+            auto_enable: true,
+            connection_key: crate::desktop::handy_keychain::load(),
+            connection_sent: false,
+            queued: std::collections::VecDeque::new(),
             seek_ms: 0,
             seek_edited: false,
             status: DesktopPlaybackStatus::default(),
@@ -192,7 +201,53 @@ impl PlayerPanel {
         }
     }
 
+    /// Queue a normal-lane action; queued actions are sent one at a time, in order.
+    fn enqueue(&mut self, action: DesktopPlaybackAction) {
+        self.queued.push_back(action);
+        self.drain_queue();
+    }
+
+    fn drain_queue(&mut self) {
+        if !self.connection_sent {
+            if let Some(key) = self.connection_key.as_deref() {
+                if let Ok(connection_key) = pulsar_protocol::HandyConnectionKey::new(key) {
+                    self.queued.push_front(DesktopPlaybackAction::SetHandyConnection { connection_key });
+                }
+            }
+            self.connection_sent = true;
+        }
+        if self.normal_pending == 0 {
+            if let Some(action) = self.queued.pop_front() {
+                self.send(action, Lane::Normal);
+            }
+        }
+    }
+
+    /// Store a new connection key and hand it to the engine.
+    pub(crate) fn set_connection_key(&mut self, key: &str) -> Result<(), String> {
+        let connection_key = pulsar_protocol::HandyConnectionKey::new(key).map_err(|e| e.to_string())?;
+        crate::desktop::handy_keychain::store(key.trim())?;
+        self.connection_key = Some(key.trim().to_string());
+        self.connection_sent = true;
+        self.enqueue(DesktopPlaybackAction::SetHandyConnection { connection_key });
+        Ok(())
+    }
+
+    pub(crate) fn has_connection_key(&self) -> bool {
+        self.connection_key.is_some() || std::env::var_os("HANDY_CONNECTION_KEY").is_some()
+    }
+
+    fn arm_action(&self) -> DesktopPlaybackAction {
+        DesktopPlaybackAction::Arm {
+            enabled: true,
+            max_speed: self.max_speed,
+            min_pct: self.min_pct,
+            max_pct: self.max_pct,
+        }
+    }
+
     pub(crate) fn poll(&mut self, watch_reviews: bool) {
+        self.drain_queue();
         loop {
             match self.replies.try_recv() {
                 Ok(reply) => {
@@ -242,30 +297,24 @@ impl PlayerPanel {
             Some(script) => {
                 self.script = script.display().to_string();
                 self.auto_script = false;
-                self.send(
-                    DesktopPlaybackAction::Open {
-                        video: video.to_path_buf(),
-                        script: script.to_path_buf(),
-                    },
-                    Lane::Normal,
-                );
+                self.enqueue(DesktopPlaybackAction::Open {
+                    video: video.to_path_buf(),
+                    script: script.to_path_buf(),
+                });
+                if self.auto_enable && self.has_connection_key() && !self.status.armed {
+                    self.enqueue(self.arm_action());
+                }
             }
             None => {
                 self.script.clear();
-                self.send(
-                    DesktopPlaybackAction::OpenMedia {
-                        video: video.to_path_buf(),
-                    },
-                    Lane::Normal,
-                );
+                self.enqueue(DesktopPlaybackAction::OpenMedia {
+                    video: video.to_path_buf(),
+                });
             }
         }
-        self.send(
-            DesktopPlaybackAction::Play {
-                sync_offset_ms: self.sync_offset_ms,
-            },
-            Lane::Normal,
-        );
+        self.enqueue(DesktopPlaybackAction::Play {
+            sync_offset_ms: self.sync_offset_ms,
+        });
     }
 
     fn open(&mut self) {
@@ -278,7 +327,10 @@ impl PlayerPanel {
             self.error = Some("Choose absolute local video and funscript paths.".into());
             return;
         }
-        self.send(DesktopPlaybackAction::Open { video, script }, Lane::Normal);
+        self.enqueue(DesktopPlaybackAction::Open { video, script });
+        if self.auto_enable && self.has_connection_key() {
+            self.enqueue(self.arm_action());
+        }
     }
 
     fn media_review_ui(&mut self, ui: &mut egui::Ui, consent: &Path) {
@@ -454,6 +506,23 @@ impl PlayerPanel {
                     }
                 };
                 self.send(action, lane);
+            }
+            ui.checkbox(&mut self.auto_enable, "Turn on automatically")
+                .on_hover_text("Enable the Handy whenever a video with a script opens");
+            ui.separator();
+            ui.label("Speed");
+            let speed_label = format!("{:.0} mm/s", f32::from(self.max_speed) * 1.25);
+            let slider = ui.add(
+                egui::Slider::new(&mut self.max_speed, 20..=400)
+                    .show_value(false)
+                    .text(speed_label),
+            );
+            if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+                self.enqueue(DesktopPlaybackAction::SetLimits {
+                    max_speed: self.max_speed,
+                    min_pct: self.min_pct,
+                    max_pct: self.max_pct,
+                });
             }
             let state = if self.status.playing {
                 "Playing"
@@ -690,6 +759,10 @@ mod tests {
             next_id: 1,
             applied_id: 0,
             last_poll: Instant::now(),
+            auto_enable: true,
+            connection_key: None,
+            connection_sent: true,
+            queued: std::collections::VecDeque::new(),
         };
 
         panel.send(DesktopPlaybackAction::Pause, Lane::Urgent);
