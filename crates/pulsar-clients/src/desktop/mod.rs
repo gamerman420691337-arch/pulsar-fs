@@ -347,6 +347,12 @@ impl PulsarDesktop {
         visuals.selection.bg_fill = Color32::from_rgb(0, 99, 113);
         visuals.selection.stroke.color = Color32::from_rgb(69, 222, 230);
         context.egui_ctx.set_visuals(visuals);
+        if let Some(state_dir) = bootstrap.parent() {
+            let socket = pulsar_video::socket_path(state_dir);
+            if let Err(error) = pulsar_video::init(context, &socket) {
+                eprintln!("pulsar: in-app video unavailable ({error}); using a separate mpv window");
+            }
+        }
         let desktop_player =
             crate::desktop_player_panel::PlayerPanel::new(endpoint.clone(), bootstrap.clone());
         let roleplay_panel = crate::roleplay_panel::RoleplayPanel::new(

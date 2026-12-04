@@ -2495,6 +2495,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libmpv2"
+version = "6.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a8d04f1b5e14cd038b2d64bde8b4ca71006c45670790f50344b6ced4337c5d7c"
+dependencies = [
+ "libmpv2-sys",
+]
+
+[[package]]
+name = "libmpv2-sys"
+version = "4.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edb32cabe7176b7d270b0dca6ff418b75187ae8d3854423e3d06fbff376841e4"
+
+[[package]]
 name = "libredox"
 version = "0.1.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3443,6 +3458,7 @@ dependencies = [
  "eframe",
  "image",
  "pulsar-protocol",
+ "pulsar-video",
  "rustix 1.1.4",
  "serde",
  "serde_json",
@@ -3508,6 +3524,14 @@ dependencies = [
  "serde_json",
  "sha2",
  "socket2",
+]
+
+[[package]]
+name = "pulsar-video"
+version = "0.8.0"
+dependencies = [
+ "eframe",
+ "libmpv2",
 ]
 
 [[package]]

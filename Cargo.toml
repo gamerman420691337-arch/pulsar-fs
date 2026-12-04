@@ -4,6 +4,7 @@ members = [
     "crates/pulsar-protocol",
     "crates/pulsar-engine",
     "crates/pulsar-clients",
+    "crates/pulsar-video",
     "crates/pulsar-worker",
 ]
 default-members = [".", "crates/pulsar-worker"]

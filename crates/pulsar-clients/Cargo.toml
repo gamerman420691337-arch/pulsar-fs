@@ -9,6 +9,7 @@ anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 clap_complete = "4.5"
 eframe = "0.31"
+pulsar-video = { path = "../pulsar-video" }
 pulsar-protocol = { path = "../pulsar-protocol" }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"

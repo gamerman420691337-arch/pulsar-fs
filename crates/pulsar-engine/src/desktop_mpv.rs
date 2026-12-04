@@ -35,6 +35,8 @@ mod native {
         directory: Option<tempfile::TempDir>,
         next_request: u64,
         operation_deadline: Option<Instant>,
+        /// Driving the Desktop's embedded player instead of an Engine-owned process.
+        attached: bool,
     }
 
     fn remaining(deadline: Instant) -> Result<Duration> {
@@ -104,11 +106,59 @@ mod native {
 
     impl MpvPlayer {
         pub(crate) fn open(video: &Path, runtime_dir: &Path) -> Result<Self> {
+            let embedded = runtime_dir.join("embedded.sock");
+            if embedded.exists() {
+                match Self::attach(video, &embedded) {
+                    Ok(player) => return Ok(player),
+                    Err(error) => eprintln!("pulsar engine: embedded player unavailable: {error:#}"),
+                }
+            }
             Self::open_with_headless(
                 video,
                 runtime_dir,
                 std::env::var_os("PULSAR_PLAYER_HEADLESS").is_some_and(|v| v == "1"),
             )
+        }
+
+        /// Load `video` into the Desktop's embedded mpv through its private IPC socket.
+        fn attach(video: &Path, socket: &Path) -> Result<Self> {
+            anyhow::ensure!(video.is_absolute(), "player paths must be absolute");
+            let video = video.canonicalize().context("local video is unavailable")?;
+            anyhow::ensure!(video.metadata()?.is_file(), "local video must be a regular file");
+            let stream = UnixStream::connect(socket).context("embedded player socket")?;
+            stream.set_read_timeout(Some(RPC_TIMEOUT))?;
+            stream.set_write_timeout(Some(RPC_TIMEOUT))?;
+            let mut player = Self {
+                child: None,
+                stream: Some(BufReader::new(stream)),
+                directory: None,
+                next_request: 1,
+                operation_deadline: Some(Instant::now() + START_TIMEOUT),
+                attached: true,
+            };
+            let deadline = Instant::now() + START_TIMEOUT;
+            let ready = (|| -> Result<()> {
+                player.command(json!(["set_property", "pause", true]), false)?;
+                let path = video.to_str().context("video path is not UTF-8")?;
+                player.command(json!(["loadfile", path, "replace"]), false)?;
+                loop {
+                    let path_now = player.command(json!(["get_property", "path"]), true)?;
+                    if path_now.as_ref().and_then(Value::as_str) == Some(path)
+                        && player.state()?.duration_ms > 0
+                        && player.command(json!(["get_property", "video-params"]), true)?.is_some()
+                    {
+                        return Ok(());
+                    }
+                    remaining(deadline)?;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            })();
+            if let Err(error) = ready {
+                player.close();
+                return Err(error.context("the embedded player could not load the video"));
+            }
+            player.operation_deadline = None;
+            Ok(player)
         }
 
         fn open_with_headless(video: &Path, runtime_dir: &Path, headless: bool) -> Result<Self> {
@@ -159,13 +209,6 @@ mod native {
                     "--osc=no",
                     "--title=Pulsar video",
                 ])
-                // Pulsar shows the picture in its own window; mpv only plays audio and
-                // keeps the clock. PULSAR_MPV_WINDOW=1 restores the separate window.
-                .args(if std::env::var_os("PULSAR_MPV_WINDOW").is_some() {
-                    &[][..]
-                } else {
-                    &["--vo=null"][..]
-                })
                 .arg(ipc)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -211,6 +254,7 @@ mod native {
                 directory: Some(directory),
                 next_request: 1,
                 operation_deadline: Some(Instant::now() + START_TIMEOUT),
+                attached: false,
             };
             let deadline = Instant::now() + START_TIMEOUT;
             let connected = (|| -> Result<()> {
@@ -299,12 +343,13 @@ mod native {
 
         pub(crate) fn state(&mut self) -> Result<MpvState> {
             let result = (|| -> Result<MpvState> {
-                if self
-                    .child
-                    .as_mut()
-                    .context("mpv player is closed")?
-                    .try_wait()?
-                    .is_some()
+                if !self.attached
+                    && self
+                        .child
+                        .as_mut()
+                        .context("mpv player is closed")?
+                        .try_wait()?
+                        .is_some()
                 {
                     self.close();
                     bail!("mpv player exited");
@@ -378,7 +423,13 @@ mod native {
             if let Some(mut reader) = self.stream.take() {
                 let stream = reader.get_mut();
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
-                let _ = stream.write_all(b"{\"command\":[\"quit\"]}\n");
+                // The embedded player belongs to the Desktop: unload, never quit it.
+                let message: &[u8] = if self.attached {
+                    b"{\"command\":[\"stop\"]}\n"
+                } else {
+                    b"{\"command\":[\"quit\"]}\n"
+                };
+                let _ = stream.write_all(message);
                 let _ = stream.shutdown(Shutdown::Both);
             }
             if let Some(mut child) = self.child.take() {
