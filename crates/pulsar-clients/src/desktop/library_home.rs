@@ -1056,7 +1056,7 @@ fn make_thumbnail(video: &Path, url: Option<&str>) -> Option<egui::ColorImage> {
             None => Command::new("ffmpeg")
                 .args(["-hide_banner", "-loglevel", "error", "-y", "-ss", "8", "-i"])
                 .arg(video)
-                .args(["-frames:v", "1", "-vf", "scale=440:-2", "-q:v", "5"])
+                .args(["-frames:v", "1", "-vf", "scale=440:-2:out_range=full,format=yuvj420p", "-q:v", "5"])
                 .arg(&file)
                 .status()
                 .is_ok_and(|s| s.success()),
