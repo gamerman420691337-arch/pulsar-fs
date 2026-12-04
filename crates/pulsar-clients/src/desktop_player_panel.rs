@@ -64,6 +64,7 @@ pub(crate) struct PlayerPanel {
     scrub: Option<f32>,
     /// A file chooser that is open: (is_script, result).
     picking: Option<mpsc::Receiver<(bool, Option<PathBuf>)>>,
+    logged_error: Option<String>,
 }
 
 impl PlayerPanel {
@@ -112,6 +113,7 @@ impl PlayerPanel {
             stroke_dirty: false,
             scrub: None,
             picking: None,
+            logged_error: None,
             seek_ms: 0,
             seek_edited: false,
             status: DesktopPlaybackStatus::default(),
@@ -135,7 +137,7 @@ impl PlayerPanel {
     }
 
     fn rpc_pending(&self) -> bool {
-        self.normal_pending != 0 || self.urgent_pending != 0 || self.stop_pending
+        self.normal_pending != 0 || self.urgent_pending != 0 || self.stop_pending || !self.queued.is_empty()
     }
 
     /// Device state for the status bar: (connected, armed, playing).
@@ -148,7 +150,7 @@ impl PlayerPanel {
     }
 
     pub(crate) fn needs_repaint(&self) -> bool {
-        self.status.loaded || self.status.media_review.is_some() || self.busy()
+        self.status.loaded || self.status.media_review.is_some() || self.busy() || !self.queued.is_empty()
     }
 
     pub(crate) fn session_controls(&mut self, ui: &mut egui::Ui) {
@@ -297,6 +299,14 @@ impl PlayerPanel {
                     }
                 }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+        // Queued user actions go before the next status check.
+        self.drain_queue();
+        if let Some(error) = &self.error {
+            if self.logged_error.as_ref() != Some(error) {
+                eprintln!("pulsar player: {error}");
+                self.logged_error = Some(error.clone());
             }
         }
         if (watch_reviews
@@ -1051,6 +1061,7 @@ mod tests {
             stroke_dirty: false,
             scrub: None,
             picking: None,
+            logged_error: None,
         };
 
         panel.send(DesktopPlaybackAction::Pause, Lane::Urgent);
