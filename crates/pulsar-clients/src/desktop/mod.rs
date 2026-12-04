@@ -1505,6 +1505,12 @@ impl eframe::App for PulsarDesktop {
         }
         self.last_tick = now;
         self.welcome(context);
+        if self.tab == Tab::Player && self.desktop_player.fullscreen() {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::default().fill(Color32::BLACK))
+                .show(context, |ui| self.desktop_player.fullscreen_ui(ui));
+            return;
+        }
         let view = View::of(self.tab);
         egui::TopBottomPanel::top("pulsar-header").show(context, |ui| {
             ui.horizontal(|ui| {

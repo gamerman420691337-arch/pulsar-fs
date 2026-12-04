@@ -159,6 +159,13 @@ mod native {
                     "--osc=no",
                     "--title=Pulsar video",
                 ])
+                // Pulsar shows the picture in its own window; mpv only plays audio and
+                // keeps the clock. PULSAR_MPV_WINDOW=1 restores the separate window.
+                .args(if std::env::var_os("PULSAR_MPV_WINDOW").is_some() {
+                    &[][..]
+                } else {
+                    &["--vo=null"][..]
+                })
                 .arg(ipc)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

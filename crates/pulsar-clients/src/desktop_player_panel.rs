@@ -56,6 +56,7 @@ pub(crate) struct PlayerPanel {
     connection_key: Option<String>,
     connection_sent: bool,
     queued: std::collections::VecDeque<DesktopPlaybackAction>,
+    video_view: crate::video_view::VideoView,
 }
 
 impl PlayerPanel {
@@ -99,6 +100,7 @@ impl PlayerPanel {
             connection_key: crate::desktop::handy_keychain::load(),
             connection_sent: false,
             queued: std::collections::VecDeque::new(),
+            video_view: crate::video_view::VideoView::new(),
             seek_ms: 0,
             seek_edited: false,
             status: DesktopPlaybackStatus::default(),
@@ -380,10 +382,72 @@ impl PlayerPanel {
         }
     }
 
+    fn speed_slider(&mut self, ui: &mut egui::Ui) {
+        ui.label("Speed");
+        let speed_label = format!("{:.0} mm/s", f32::from(self.max_speed) * 1.25);
+        let slider = ui.add(
+            egui::Slider::new(&mut self.max_speed, 20..=400)
+                .show_value(false)
+                .text(speed_label),
+        );
+        if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+            self.enqueue(DesktopPlaybackAction::SetLimits {
+                max_speed: self.max_speed,
+                min_pct: self.min_pct,
+                max_pct: self.max_pct,
+            });
+        }
+    }
+
+    fn sync_video(&mut self) {
+        let video = PathBuf::from(self.video.trim());
+        let loaded = self.status.loaded && video.is_absolute();
+        self.video_view.sync(
+            loaded.then_some(video.as_path()),
+            self.status.position_ms,
+            self.status.playing,
+        );
+    }
+
+    pub(crate) fn fullscreen(&self) -> bool {
+        self.video_view.fullscreen
+    }
+
+    /// Full-window video with a small control row.
+    pub(crate) fn fullscreen_ui(&mut self, ui: &mut egui::Ui) {
+        self.sync_video();
+        let size = ui.available_size() - egui::vec2(0.0, 36.0);
+        self.video_view.ui(ui, size);
+        ui.horizontal(|ui| {
+            if self.status.playing {
+                if ui.button("⏸ Pause").clicked() {
+                    self.send(DesktopPlaybackAction::Pause, Lane::Urgent);
+                }
+            } else if ui.button("▶ Play").clicked() {
+                self.enqueue(DesktopPlaybackAction::Play {
+                    sync_offset_ms: self.sync_offset_ms,
+                });
+            }
+            self.speed_slider(ui);
+            ui.label(egui::RichText::new("Double-click or Esc to leave fullscreen").weak());
+        });
+        if ui.input(|i| i.key_pressed(egui::Key::Space)) {
+            if self.status.playing {
+                self.send(DesktopPlaybackAction::Pause, Lane::Urgent);
+            } else {
+                self.enqueue(DesktopPlaybackAction::Play {
+                    sync_offset_ms: self.sync_offset_ms,
+                });
+            }
+        }
+    }
+
     pub(crate) fn ui(&mut self, ui: &mut egui::Ui, consent: &Path, project: Option<&ProjectId>) {
-        ui.heading("Video + Handy player");
-        ui.label("Pulsar controls the video, audio and script. Video opens in an mpv window.");
-        ui.small("Drop local files here, or paste their absolute paths. No model is needed.");
+        self.sync_video();
+        let width = ui.available_width();
+        let height = (width * 9.0 / 16.0).min(ui.available_height() * 0.62).max(160.0);
+        self.video_view.ui(ui, egui::vec2(width, height));
+        ui.small("Double-click the video for fullscreen. Drop files here, or open them from Library → Videos.");
         for file in ui.input(|input| input.raw.dropped_files.clone()) {
             if let Some(path) = file.path {
                 if path
@@ -510,20 +574,7 @@ impl PlayerPanel {
             ui.checkbox(&mut self.auto_enable, "Turn on automatically")
                 .on_hover_text("Enable the Handy whenever a video with a script opens");
             ui.separator();
-            ui.label("Speed");
-            let speed_label = format!("{:.0} mm/s", f32::from(self.max_speed) * 1.25);
-            let slider = ui.add(
-                egui::Slider::new(&mut self.max_speed, 20..=400)
-                    .show_value(false)
-                    .text(speed_label),
-            );
-            if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
-                self.enqueue(DesktopPlaybackAction::SetLimits {
-                    max_speed: self.max_speed,
-                    min_pct: self.min_pct,
-                    max_pct: self.max_pct,
-                });
-            }
+            self.speed_slider(ui);
             let state = if self.status.playing {
                 "Playing"
             } else if self.status.assistant_grant.is_some() {
@@ -763,6 +814,7 @@ mod tests {
             connection_key: None,
             connection_sent: true,
             queued: std::collections::VecDeque::new(),
+            video_view: crate::video_view::VideoView::new(),
         };
 
         panel.send(DesktopPlaybackAction::Pause, Lane::Urgent);
