@@ -9,6 +9,8 @@ import { hasForbiddenClientRuntimeReference } from "./architecture-source-guards
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const metadata = JSON.parse(execFileSync("cargo", ["metadata", "--format-version", "1", "--no-deps", "--manifest-path", path.join(root,"Cargo.toml")], { encoding:"utf8" }));
 const expected = ["pulsar-core","pulsar-protocol","pulsar-engine","pulsar-clients"];
+// pulsar-video: an isolated leaf that holds the only unsafe code (libmpv + OpenGL embedding).
+const leafLibraries = ["pulsar-video"];
 const packages = new Map(metadata.packages.map(p => [p.name,p]));
 const failures=[];
 const checks=[];
@@ -18,7 +20,7 @@ function check(name, condition, detail="") {
 }
 for(const name of expected) check("workspace:"+name,packages.has(name));
 const allLibraries = metadata.packages.filter(p=>p.targets.some(t=>t.kind.includes("lib"))).map(p=>p.name).sort();
-check("exactly-four-product-libraries",JSON.stringify(allLibraries)===JSON.stringify([...expected].sort()),allLibraries.join(","));
+check("exactly-four-product-libraries",JSON.stringify(allLibraries)===JSON.stringify([...expected,...leafLibraries].sort()),allLibraries.join(","));
 const workerPackage=packages.get("pulsar-worker");
 check("worker-binary-only",!!workerPackage && workerPackage.targets.some(t=>t.kind.includes("bin")) && !workerPackage.targets.some(t=>t.kind.includes("lib")));
 const banned = {
@@ -27,6 +29,7 @@ const banned = {
  "pulsar-worker": ["pulsar-clients","eframe","egui","pulsar"],
  "pulsar-engine": ["pulsar-clients","eframe","egui"],
  "pulsar-clients": ["pulsar-engine","ort","rusqlite","serialport","wasmtime"],
+ "pulsar-video": ["pulsar-core","pulsar-protocol","pulsar-engine","pulsar-clients"],
 };
 for(const [name, forbidden] of Object.entries(banned)) {
  const pkg=packages.get(name);
