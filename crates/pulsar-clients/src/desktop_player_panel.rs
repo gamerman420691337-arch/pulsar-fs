@@ -86,9 +86,9 @@ impl PlayerPanel {
             video,
             script,
             auto_script,
-            max_speed: 150,
-            min_pct: 35,
-            max_pct: 65,
+            max_speed: 400,
+            min_pct: 0,
+            max_pct: 100,
             sync_offset_ms: 0,
             seek_ms: 0,
             seek_edited: false,
@@ -443,8 +443,9 @@ impl PlayerPanel {
                 ui.label("Speed cap");
                 ui.add(
                     egui::DragValue::new(&mut self.max_speed)
-                        .range(1..=300)
-                        .suffix(" units/s"),
+                        .range(1..=400)
+                        .custom_formatter(|v, _| format!("{v:.0} units/s ({:.0} mm/s)", v * 1.25))
+                        .custom_parser(|text| text.split_whitespace().next()?.parse().ok()),
                 );
                 ui.label("Stroke range");
                 ui.add(

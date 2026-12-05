@@ -394,9 +394,9 @@ impl Default for Player {
             armed_until: None,
             last_device_check: Instant::now(),
             playing: false,
-            max_speed: 150,
-            min_pct: 35,
-            max_pct: 65,
+            max_speed: 400,
+            min_pct: 0,
+            max_pct: 100,
             sync_offset_ms: 0,
         }
     }
