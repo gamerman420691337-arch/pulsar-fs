@@ -412,7 +412,8 @@ mod native {
                 }
             })();
             self.operation_deadline = None;
-            if result.is_err() {
+            // The in-app player stays loaded; only a separate mpv window is torn down.
+            if result.is_err() && !self.attached {
                 self.close();
             }
             result

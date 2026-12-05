@@ -502,7 +502,10 @@ impl Player {
         };
         mpv.pause(true)?;
         if state.eof || state.position_ms >= end {
-            mpv.seek(0)?;
+            // Restarting from the end of a file can be slow to settle; try once more.
+            if mpv.seek(0).is_err() {
+                mpv.seek(0)?;
+            }
         }
         let position = mpv.state()?.position_ms;
         ensure!(position < end, "seek before the end of playback");
@@ -1145,7 +1148,10 @@ fn run(shared: Arc<Shared>, directory: PathBuf) {
                 .to_owned(),
                 Err(error) => {
                     if !proposal {
-                        let _ = player.stop(true);
+                        // Keep the Handy enabled while it is still connected: a failed
+                        // action (e.g. a slow seek on replay) must not uncheck it.
+                        let disarm = !player.device_on();
+                        let _ = player.stop(disarm);
                     }
                     format!("{error}").chars().take(400).collect()
                 }
