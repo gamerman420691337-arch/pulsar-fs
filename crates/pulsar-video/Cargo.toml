@@ -1,0 +1,10 @@
+[package]
+name = "pulsar-video"
+version = "0.8.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Embedded libmpv video for the Pulsar Desktop (the only crate allowed OpenGL/FFI unsafe code)"
+
+[dependencies]
+eframe = "0.31"
+libmpv2 = "6"

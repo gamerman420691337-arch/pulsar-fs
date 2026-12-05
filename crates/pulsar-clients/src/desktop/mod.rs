@@ -23,6 +23,7 @@ use std::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tab {
+    Home,
     Player,
     Studio,
     Cinema,
@@ -40,6 +41,95 @@ pub(super) enum Tab {
     Plugins,
     Settings,
     Roleplay,
+}
+
+impl Tab {
+    /// Expert pages, hidden until Settings → "Show advanced pages" is on.
+    fn is_advanced(self) -> bool {
+        matches!(
+            self,
+            Tab::Library
+                | Tab::Stash
+                | Tab::Portable
+                | Tab::Browser
+                | Tab::Doctor
+                | Tab::Plugins
+                | Tab::Roleplay
+                | Tab::Automation
+                | Tab::ModelEvidence
+                | Tab::References
+                | Tab::Evidence
+        )
+    }
+}
+
+/// The four top-level views. Each groups several pages (`Tab`s).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum View {
+    Library,
+    Watch,
+    Create,
+    Settings,
+}
+
+impl View {
+    const ALL: [View; 4] = [View::Library, View::Watch, View::Create, View::Settings];
+
+    fn label(self) -> &'static str {
+        match self {
+            View::Library => "Library",
+            View::Watch => "Watch",
+            View::Create => "Create",
+            View::Settings => "Settings",
+        }
+    }
+
+    /// Pages for this view; expert pages only when `advanced` is on.
+    fn pages(self, advanced: bool) -> Vec<(Tab, &'static str)> {
+        self.all_pages()
+            .iter()
+            .filter(|(tab, _)| advanced || !tab.is_advanced())
+            .copied()
+            .collect()
+    }
+
+    fn all_pages(self) -> &'static [(Tab, &'static str)] {
+        match self {
+            View::Library => &[
+                (Tab::Home, "Videos"),
+                (Tab::Library, "Batch jobs"),
+                (Tab::Stash, "Stash publishing"),
+                (Tab::Portable, "Projects"),
+            ],
+            View::Watch => &[
+                (Tab::Player, "Play"),
+                (Tab::Cinema, "Cinema"),
+                (Tab::Studio, "Edit"),
+                (Tab::Browser, "Browser live"),
+            ],
+            View::Create => &[
+                (Tab::Generator, "Generate"),
+                (Tab::Doctor, "Doctor"),
+                (Tab::Plugins, "Script plugins"),
+                (Tab::Roleplay, "Assistant"),
+            ],
+            View::Settings => &[
+                (Tab::Settings, "General"),
+                (Tab::Devices, "Devices"),
+                (Tab::Automation, "Automation"),
+                (Tab::ModelEvidence, "Models"),
+                (Tab::References, "Reference sets"),
+                (Tab::Evidence, "Capture evidence"),
+            ],
+        }
+    }
+
+    fn of(tab: Tab) -> View {
+        View::ALL
+            .into_iter()
+            .find(|view| view.all_pages().iter().any(|(page, _)| *page == tab))
+            .unwrap_or(View::Watch)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,6 +155,8 @@ impl GeneratorInputMode {
 }
 
 mod generator_ui;
+pub(crate) mod handy_keychain;
+mod library_home;
 mod panels_ui;
 mod rpc;
 mod stash_ui;
@@ -217,6 +309,8 @@ pub struct PulsarDesktop {
     pub(super) stash_tag_resume_request: String,
     pub(super) stash_tag: Option<StashTagReceipt>,
     pub(super) library_panel: crate::library_panel::LibraryPanel,
+    pub(super) library_home: library_home::LibraryHome,
+    pub(super) handy_key_input: String,
     pub(super) reference_panel: crate::reference_panel::ReferencePanel,
     pub(super) batch_endpoint: PathBuf,
     pub(super) batch_bootstrap: PathBuf,
@@ -253,6 +347,12 @@ impl PulsarDesktop {
         visuals.selection.bg_fill = Color32::from_rgb(0, 99, 113);
         visuals.selection.stroke.color = Color32::from_rgb(69, 222, 230);
         context.egui_ctx.set_visuals(visuals);
+        if let Some(state_dir) = bootstrap.parent() {
+            let socket = pulsar_video::socket_path(state_dir);
+            if let Err(error) = pulsar_video::init(context, &socket) {
+                eprintln!("pulsar: in-app video unavailable ({error}); using a separate mpv window");
+            }
+        }
         let desktop_player =
             crate::desktop_player_panel::PlayerPanel::new(endpoint.clone(), bootstrap.clone());
         let roleplay_panel = crate::roleplay_panel::RoleplayPanel::new(
@@ -414,7 +514,7 @@ impl PulsarDesktop {
             sender,
             receiver,
             busy: false,
-            tab: Tab::Player,
+            tab: Tab::Home,
             browser_live_panel,
             browser_close_pending: false,
             project: None,
@@ -443,6 +543,8 @@ impl PulsarDesktop {
             stash_tag_request: String::new(),
             stash_tag_resume_request: String::new(),
             stash_tag: None,
+            library_home: library_home::LibraryHome::new(),
+            handy_key_input: String::new(),
             library_panel: crate::library_panel::LibraryPanel::new(
                 batch_endpoint.clone(),
                 batch_bootstrap.clone(),
@@ -1350,6 +1452,7 @@ impl eframe::App for PulsarDesktop {
         if self.browser_live_panel.busy() || self.reference_panel.busy() {
             context.request_repaint_after(Duration::from_millis(50));
         }
+        self.library_home.poll(context);
         self.library_panel.poll();
         if self.library_panel.busy() {
             context.request_repaint_after(Duration::from_millis(50));
@@ -1407,6 +1510,14 @@ impl eframe::App for PulsarDesktop {
             }
         }
         self.last_tick = now;
+        self.welcome(context);
+        if self.tab == Tab::Player && self.desktop_player.fullscreen() {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::default().fill(Color32::BLACK))
+                .show(context, |ui| self.desktop_player.fullscreen_ui(ui));
+            return;
+        }
+        let view = View::of(self.tab);
         egui::TopBottomPanel::top("pulsar-header").show(context, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
@@ -1415,7 +1526,14 @@ impl eframe::App for PulsarDesktop {
                         .strong()
                         .color(Color32::from_rgb(62, 217, 226)),
                 );
-                ui.label("Local motion workstation");
+                ui.add_space(12.0);
+                for candidate in View::ALL {
+                    let text = RichText::new(candidate.label()).size(17.0);
+                    if ui.selectable_label(view == candidate, text).clicked() && view != candidate {
+                        self.tab = candidate.pages(self.library_home.advanced())[0].0;
+                    }
+                }
+                ui.add_space(12.0);
                 if self.tab != Tab::Player {
                     self.desktop_player.session_controls(ui);
                 }
@@ -1423,7 +1541,7 @@ impl eframe::App for PulsarDesktop {
                     ui.spinner();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label("Development build / unqualified output");
+                    ui.label(RichText::new("Development build").weak());
                 });
             });
         });
@@ -1433,49 +1551,71 @@ impl eframe::App for PulsarDesktop {
                 ui.label("Inspect the engine before retrying. Reconnect checks the existing engine; it does not start another process.");
             }
             ui.horizontal(|ui| {
+                let (connected, armed, playing) = self.desktop_player.device_state();
+                let (color, device) = match (connected, armed, playing) {
+                    (_, true, true) => (Color32::from_rgb(62, 217, 226), "Handy playing"),
+                    (_, true, false) => (Color32::from_rgb(90, 200, 120), "Handy enabled"),
+                    (true, false, _) => (Color32::from_rgb(90, 200, 120), "Handy connected"),
+                    (false, false, _) => (Color32::GRAY, "No device enabled"),
+                };
+                ui.colored_label(color, "●");
+                ui.label(device);
+                ui.separator();
                 ui.label(&self.status);
                 if ui.add_enabled(!self.busy, egui::Button::new("Reconnect")).clicked() {
                     self.send(Command::Capabilities, None, None);
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let jobs = [
+                        (self.busy, "Engine working"),
+                        (self.library_home.busy(), "Loading library"),
+                        (self.library_panel.busy(), "Library batch running"),
+                        (self.desktop_player.busy(), "Player busy"),
+                        (self.reference_panel.busy(), "Reference set running"),
+                        (self.browser_live_panel.busy(), "Browser capture running"),
+                    ];
+                    let library_job = self.library_home.job_label();
+                    match jobs.iter().find(|(active, _)| *active) {
+                        Some((_, label)) => {
+                            ui.label(library_job.as_deref().filter(|_| !self.busy).unwrap_or(label));
+                            ui.spinner();
+                        }
+                        None => {
+                            ui.label(RichText::new("Idle").weak());
+                        }
+                    }
+                });
             });
         });
+        let editing = matches!(view, View::Watch | View::Create) && self.tab != Tab::Player;
         egui::SidePanel::left("pulsar-project")
-            .default_width(245.0)
-            .min_width(200.0)
+            .default_width(if editing { 245.0 } else { 170.0 })
+            .min_width(150.0)
             .resizable(true)
             .show(context, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for (tab, label) in [
-                            (Tab::Player, "Player"),
-                            (Tab::Studio, "Studio"),
-                            (Tab::Cinema, "Cinema"),
-                            (Tab::Generator, "Generator"),
-                            (Tab::ModelEvidence, "Model evidence"),
-                            (Tab::Browser, "Browser live"),
-                            (Tab::Library, "Library batches"),
-                            (Tab::References, "Reference sets"),
-                            (Tab::Doctor, "Doctor"),
-                            (Tab::Portable, "Portable projects"),
-                            (Tab::Devices, "Devices"),
-                            (Tab::Automation, "Automation"),
-                            (Tab::Stash, "Stash"),
-                            (Tab::Evidence, "Capture evidence"),
-                            (Tab::Plugins, "WASM editor"),
-                            (Tab::Settings, "Settings"),
-                            (Tab::Roleplay, "Roleplay"),
-                        ] {
-                            ui.selectable_value(&mut self.tab, tab, label);
+                    ui.add_space(6.0);
+                    for (page, label) in view.pages(self.library_home.advanced()).iter() {
+                        let selected = self.tab == *page;
+                        let text = RichText::new(*label).size(15.0);
+                        if ui
+                            .add_sized([ui.available_width(), 30.0], egui::SelectableLabel::new(selected, text))
+                            .clicked()
+                        {
+                            self.tab = *page;
                         }
-                    });
-                    ui.separator();
-                    self.project_panel(ui);
+                    }
+                    if editing {
+                        ui.separator();
+                        self.project_panel(ui);
+                    }
                 });
             });
+        let show_timeline = editing || self.tab == Tab::References;
         egui::TopBottomPanel::bottom("pulsar-timeline")
             .resizable(true)
             .default_height(205.0)
-            .show(context, |ui| {
+            .show_animated(context, show_timeline, |ui| {
                 if self.tab == Tab::References {
                     if let Some(seconds) = self
                         .reference_panel
@@ -1489,6 +1629,12 @@ impl eframe::App for PulsarDesktop {
                 }
             });
         egui::CentralPanel::default().show(context, |ui| match self.tab {
+            Tab::Home => {
+                if let Some(library_home::LibraryAction::Play { video, script }) = self.library_home.ui(ui) {
+                    self.desktop_player.play_files(&video, script.as_deref());
+                    self.tab = Tab::Player;
+                }
+            }
             Tab::Player => {
                 self.desktop_player.ui(
                     ui,
@@ -1499,6 +1645,17 @@ impl eframe::App for PulsarDesktop {
             Tab::Roleplay => self.roleplay_panel.ui(ui),
             Tab::Settings => {
                 egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.handy_settings(ui);
+                    ui.separator();
+                    let mut advanced = self.library_home.advanced();
+                    if ui
+                        .checkbox(&mut advanced, "Show advanced pages")
+                        .on_hover_text("Batch jobs, Stash publishing, projects, models, evidence and other expert tools")
+                        .changed()
+                    {
+                        self.library_home.set_advanced(advanced);
+                    }
+                    ui.separator();
                     self.consent_settings(ui);
                     ui.separator();
                     self.assistant_settings.ui(ui);
@@ -1698,4 +1855,97 @@ pub(super) fn image_origin_scope_matches(
         && report.candidate_id == candidate.candidate_id
         && report.base_revision == candidate.base_revision
         && report.motion == candidate.motion
+}
+
+impl PulsarDesktop {
+    /// Handy connection key entry, saved to the system keychain.
+    fn handy_settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Your Handy");
+        ui.horizontal(|ui| {
+            ui.label("Connection key:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.handy_key_input)
+                    .password(true)
+                    .hint_text("from the Handy app")
+                    .desired_width(160.0),
+            );
+            if ui.button("Save").clicked() {
+                let key = std::mem::take(&mut self.handy_key_input);
+                self.status = match self.desktop_player.set_connection_key(&key) {
+                    Ok(()) => "Handy connection key saved to your keychain.".into(),
+                    Err(error) => error,
+                };
+            }
+        });
+        if self.desktop_player.has_connection_key() {
+            ui.colored_label(Color32::from_rgb(90, 200, 120), "● Connection key saved");
+        } else {
+            ui.label("Find the key in the Handy app or on handyfeeling.com. It's saved in your system keychain.");
+        }
+    }
+
+    /// First-run welcome: videos folder, Stash, Handy.
+    fn welcome(&mut self, context: &egui::Context) {
+        if self.library_home.welcomed() {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Welcome to Pulsar")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut open)
+            .show(context, |ui| {
+                ui.set_width(460.0);
+                ui.label(RichText::new("Three quick steps and you're ready to play.").size(16.0));
+                ui.add_space(10.0);
+
+                ui.label(RichText::new("1. Where are your videos?").strong());
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!self.library_home.picking(), egui::Button::new("📁 Choose folder…"))
+                        .clicked()
+                    {
+                        self.library_home.pick_folder();
+                    }
+                    match self.library_home.folders().len() {
+                        0 => ui.label(RichText::new("No folder yet").weak()),
+                        n => ui.colored_label(Color32::from_rgb(90, 200, 120), format!("● {n} folder(s) added")),
+                    };
+                });
+                ui.add_space(8.0);
+
+                ui.label(RichText::new("2. Stash").strong());
+                match self.library_home.stash_scene_count() {
+                    Some(count) => {
+                        ui.colored_label(
+                            Color32::from_rgb(90, 200, 120),
+                            format!("● Found Stash with {count} scenes"),
+                        );
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new(format!(
+                                "Not found at {}. You can skip this, or set the address in Library → Videos.",
+                                self.library_home.stash_endpoint()
+                            ))
+                            .weak(),
+                        );
+                    }
+                }
+                ui.add_space(8.0);
+
+                ui.label(RichText::new("3. Connect your Handy").strong());
+                self.handy_settings(ui);
+                ui.add_space(12.0);
+
+                if ui.button(RichText::new("Start watching").size(16.0)).clicked() {
+                    self.library_home.set_welcomed();
+                    self.tab = Tab::Home;
+                }
+            });
+        if !open {
+            self.library_home.set_welcomed();
+        }
+    }
 }

@@ -51,6 +51,20 @@ pub(crate) struct PlayerPanel {
     next_id: u64,
     applied_id: u64,
     last_poll: Instant,
+    /// Turn the Handy on automatically when a video with a script opens.
+    pub(crate) auto_enable: bool,
+    connection_key: Option<String>,
+    connection_sent: bool,
+    queued: std::collections::VecDeque<DesktopPlaybackAction>,
+    video_view: pulsar_video::VideoView,
+    /// Live stroke length (the speed bar), percent.
+    stroke_pct: u8,
+    stroke_dirty: bool,
+    /// Seek bar drag position, 0..1.
+    scrub: Option<f32>,
+    /// A file chooser that is open: (is_script, result).
+    picking: Option<mpsc::Receiver<(bool, Option<PathBuf>)>>,
+    logged_error: Option<String>,
 }
 
 impl PlayerPanel {
@@ -90,6 +104,16 @@ impl PlayerPanel {
             min_pct: 0,
             max_pct: 100,
             sync_offset_ms: 0,
+            auto_enable: true,
+            connection_key: crate::desktop::handy_keychain::load(),
+            connection_sent: false,
+            queued: std::collections::VecDeque::new(),
+            video_view: pulsar_video::VideoView::new(),
+            stroke_pct: 100,
+            stroke_dirty: false,
+            scrub: None,
+            picking: None,
+            logged_error: None,
             seek_ms: 0,
             seek_edited: false,
             status: DesktopPlaybackStatus::default(),
@@ -113,7 +137,12 @@ impl PlayerPanel {
     }
 
     fn rpc_pending(&self) -> bool {
-        self.normal_pending != 0 || self.urgent_pending != 0 || self.stop_pending
+        self.normal_pending != 0 || self.urgent_pending != 0 || self.stop_pending || !self.queued.is_empty()
+    }
+
+    /// Device state for the status bar: (connected, armed, playing).
+    pub(crate) fn device_state(&self) -> (bool, bool, bool) {
+        (self.status.connected, self.status.armed, self.status.playing)
     }
 
     pub(crate) fn busy(&self) -> bool {
@@ -121,7 +150,7 @@ impl PlayerPanel {
     }
 
     pub(crate) fn needs_repaint(&self) -> bool {
-        self.status.loaded || self.status.media_review.is_some() || self.busy()
+        self.status.loaded || self.status.media_review.is_some() || self.busy() || !self.queued.is_empty()
     }
 
     pub(crate) fn session_controls(&mut self, ui: &mut egui::Ui) {
@@ -187,7 +216,62 @@ impl PlayerPanel {
         }
     }
 
+    /// Queue a normal-lane action; queued actions are sent one at a time, in order.
+    fn enqueue(&mut self, action: DesktopPlaybackAction) {
+        self.queued.push_back(action);
+        self.drain_queue();
+    }
+
+    fn drain_queue(&mut self) {
+        if !self.connection_sent {
+            if let Some(key) = self.connection_key.as_deref() {
+                if let Ok(connection_key) = pulsar_protocol::HandyConnectionKey::new(key) {
+                    self.queued.push_front(DesktopPlaybackAction::SetHandyConnection { connection_key });
+                }
+            }
+            self.connection_sent = true;
+        }
+        if self.stroke_dirty && self.urgent_pending == 0 {
+            self.stroke_dirty = false;
+            self.send(
+                DesktopPlaybackAction::SetStroke {
+                    percent: self.stroke_pct,
+                },
+                Lane::Urgent,
+            );
+        }
+        if self.normal_pending == 0 {
+            if let Some(action) = self.queued.pop_front() {
+                self.send(action, Lane::Normal);
+            }
+        }
+    }
+
+    /// Store a new connection key and hand it to the engine.
+    pub(crate) fn set_connection_key(&mut self, key: &str) -> Result<(), String> {
+        let connection_key = pulsar_protocol::HandyConnectionKey::new(key).map_err(|e| e.to_string())?;
+        crate::desktop::handy_keychain::store(key.trim())?;
+        self.connection_key = Some(key.trim().to_string());
+        self.connection_sent = true;
+        self.enqueue(DesktopPlaybackAction::SetHandyConnection { connection_key });
+        Ok(())
+    }
+
+    pub(crate) fn has_connection_key(&self) -> bool {
+        self.connection_key.is_some() || std::env::var_os("HANDY_CONNECTION_KEY").is_some()
+    }
+
+    fn arm_action(&self) -> DesktopPlaybackAction {
+        DesktopPlaybackAction::Arm {
+            enabled: true,
+            max_speed: self.max_speed,
+            min_pct: self.min_pct,
+            max_pct: self.max_pct,
+        }
+    }
+
     pub(crate) fn poll(&mut self, watch_reviews: bool) {
+        self.drain_queue();
         loop {
             match self.replies.try_recv() {
                 Ok(reply) => {
@@ -217,6 +301,14 @@ impl PlayerPanel {
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
+        // Queued user actions go before the next status check.
+        self.drain_queue();
+        if let Some(error) = &self.error {
+            if self.logged_error.as_ref() != Some(error) {
+                eprintln!("pulsar player: {error}");
+                self.logged_error = Some(error.clone());
+            }
+        }
         if (watch_reviews
             || self.status.loaded
             || self.status.busy
@@ -229,6 +321,34 @@ impl PlayerPanel {
         }
     }
 
+    /// Open a video (with its script, if any) and start playing at once.
+    pub(crate) fn play_files(&mut self, video: &Path, script: Option<&Path>) {
+        self.error = None;
+        self.video = video.display().to_string();
+        match script {
+            Some(script) => {
+                self.script = script.display().to_string();
+                self.auto_script = false;
+                self.enqueue(DesktopPlaybackAction::Open {
+                    video: video.to_path_buf(),
+                    script: script.to_path_buf(),
+                });
+                if self.auto_enable && self.has_connection_key() && !self.status.armed {
+                    self.enqueue(self.arm_action());
+                }
+            }
+            None => {
+                self.script.clear();
+                self.enqueue(DesktopPlaybackAction::OpenMedia {
+                    video: video.to_path_buf(),
+                });
+            }
+        }
+        self.enqueue(DesktopPlaybackAction::Play {
+            sync_offset_ms: self.sync_offset_ms,
+        });
+    }
+
     fn open(&mut self) {
         if self.auto_script || self.script.trim().is_empty() {
             self.script = adjacent_script(&self.video);
@@ -239,7 +359,10 @@ impl PlayerPanel {
             self.error = Some("Choose absolute local video and funscript paths.".into());
             return;
         }
-        self.send(DesktopPlaybackAction::Open { video, script }, Lane::Normal);
+        self.enqueue(DesktopPlaybackAction::Open { video, script });
+        if self.auto_enable && self.has_connection_key() {
+            self.enqueue(self.arm_action());
+        }
     }
 
     fn media_review_ui(&mut self, ui: &mut egui::Ui, consent: &Path) {
@@ -289,10 +412,231 @@ impl PlayerPanel {
         }
     }
 
+    /// Open the system file chooser for a video (or a funscript) without blocking the UI.
+    fn pick(&mut self, script: bool) {
+        let (tx, rx) = mpsc::channel();
+        let start = PathBuf::from(self.video.trim())
+            .parent()
+            .filter(|dir| dir.is_dir())
+            .map(Path::to_path_buf);
+        std::thread::spawn(move || {
+            let _ = tx.send((script, choose_file(script, start.as_deref())));
+        });
+        self.picking = Some(rx);
+    }
+
+    /// A chosen video plays straight away (with the funscript beside it, if any).
+    fn poll_picker(&mut self) {
+        let Some(rx) = &self.picking else { return };
+        let Ok((script, chosen)) = rx.try_recv() else { return };
+        self.picking = None;
+        let Some(path) = chosen else { return };
+        if script {
+            self.script = path.display().to_string();
+            self.auto_script = false;
+            let video = PathBuf::from(self.video.trim());
+            if video.is_file() {
+                self.play_files(&video, Some(&path));
+            }
+        } else {
+            self.video = path.display().to_string();
+            let beside = adjacent_script(&self.video);
+            let script = (!beside.is_empty() && Path::new(&beside).is_file()).then(|| PathBuf::from(&beside));
+            self.play_files(&path, script.as_deref());
+        }
+    }
+
+    /// Vertical speed bar: top = full stroke, bottom = short and slow. Applied live.
+    fn speed_bar(&mut self, ui: &mut egui::Ui, height: f32) {
+        ui.vertical_centered(|ui| {
+            ui.set_width(56.0);
+            ui.label(egui::RichText::new("Speed").small());
+            ui.spacing_mut().slider_width = (height - 60.0).max(80.0);
+            let bar = ui.add(
+                egui::Slider::new(&mut self.stroke_pct, 10..=100)
+                    .vertical()
+                    .show_value(false),
+            );
+            if bar.changed() {
+                self.stroke_dirty = true;
+            }
+            ui.label(egui::RichText::new(format!("{}%", self.stroke_pct)).strong());
+        });
+    }
+
+    fn toggle_play(&mut self) {
+        if self.status.playing {
+            self.send(DesktopPlaybackAction::Pause, Lane::Urgent);
+        } else {
+            self.enqueue(DesktopPlaybackAction::Play {
+                sync_offset_ms: self.sync_offset_ms,
+            });
+        }
+    }
+
+    fn seek_to(&mut self, position_ms: u64) {
+        let position_ms = position_ms.min(self.status.duration_ms.saturating_sub(500));
+        self.video_view.jump(position_ms);
+        // Only the newest seek matters.
+        self.queued
+            .retain(|action| !matches!(action, DesktopPlaybackAction::Seek { .. }));
+        self.enqueue(DesktopPlaybackAction::Seek { position_ms });
+    }
+
+    fn seek_by(&mut self, delta_ms: i64) {
+        let now = self.video_view.position_ms() as i64;
+        self.seek_to((now + delta_ms).max(0) as u64);
+    }
+
+    /// YouTube-style controls: seek bar, time, play/pause, ±10 s, fullscreen.
+    fn transport(&mut self, ui: &mut egui::Ui) {
+        let duration = self.status.duration_ms;
+        let position = self.video_view.position_ms().min(duration);
+        // Seek bar.
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 18.0),
+            egui::Sense::click_and_drag(),
+        );
+        let bar = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 6.0));
+        let fraction_at = |x: f32| ((x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+        if let Some(pointer) = response.interact_pointer_pos() {
+            if response.dragged() || response.is_pointer_button_down_on() {
+                self.scrub = Some(fraction_at(pointer.x));
+            }
+        }
+        if (response.drag_stopped() || response.clicked()) && duration > 0 {
+            if let Some(fraction) = self.scrub.take().or_else(|| {
+                response.interact_pointer_pos().map(|p| fraction_at(p.x))
+            }) {
+                self.seek_to((f64::from(fraction) * duration as f64) as u64);
+            }
+        }
+        let shown = match (self.scrub, duration) {
+            (Some(fraction), _) => fraction,
+            (None, 0) => 0.0,
+            (None, d) => position as f32 / d as f32,
+        };
+        let painter = ui.painter();
+        let accent = egui::Color32::from_rgb(230, 60, 60);
+        painter.rect_filled(bar, 3.0, egui::Color32::from_gray(70));
+        painter.rect_filled(
+            egui::Rect::from_min_max(bar.min, egui::pos2(bar.left() + bar.width() * shown, bar.bottom())),
+            3.0,
+            accent,
+        );
+        painter.circle_filled(egui::pos2(bar.left() + bar.width() * shown, bar.center().y), 7.0, accent);
+        if let (Some(hover), true) = (response.hover_pos(), duration > 0) {
+            let at = (f64::from(fraction_at(hover.x)) * duration as f64) as u64;
+            response.on_hover_text_at_pointer(clock_text(at));
+        }
+        // Buttons and time.
+        ui.horizontal(|ui| {
+            let big = |text: &str| egui::RichText::new(text).size(20.0);
+            if ui.button(big("⏪")).on_hover_text("Back 10 s (←)").clicked() {
+                self.seek_by(-10_000);
+            }
+            let play = if self.status.playing { "⏸" } else { "▶" };
+            if ui.button(big(play)).on_hover_text("Play / pause (Space)").clicked() {
+                self.toggle_play();
+            }
+            if ui.button(big("⏩")).on_hover_text("Forward 10 s (→)").clicked() {
+                self.seek_by(10_000);
+            }
+            ui.label(
+                egui::RichText::new(format!("{} / {}", clock_text(position), clock_text(duration)))
+                    .monospace(),
+            );
+            ui.label(
+                egui::RichText::new(format!("−{} left", clock_text(duration.saturating_sub(position))))
+                    .monospace()
+                    .weak(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = if self.video_view.fullscreen { "Exit fullscreen" } else { "⛶ Fullscreen" };
+                if ui.button(label).on_hover_text("F").clicked() {
+                    self.set_fullscreen(ui.ctx(), !self.video_view.fullscreen);
+                }
+            });
+        });
+        self.keys(ui.ctx());
+    }
+
+    fn set_fullscreen(&mut self, context: &egui::Context, on: bool) {
+        self.video_view.fullscreen = on;
+        context.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+    }
+
+    /// Space, ←/→ (10 s), ↑/↓ (speed), F (fullscreen) unless a text box has focus.
+    fn keys(&mut self, context: &egui::Context) {
+        if context.wants_keyboard_input() || !self.status.loaded {
+            return;
+        }
+        let (space, left, right, up, down, f) = context.input(|i| {
+            (
+                i.key_pressed(egui::Key::Space),
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::F),
+            )
+        });
+        if space {
+            self.toggle_play();
+        }
+        if left {
+            self.seek_by(-10_000);
+        }
+        if right {
+            self.seek_by(10_000);
+        }
+        if up || down {
+            let step: i16 = if up { 10 } else { -10 };
+            self.stroke_pct = (i16::from(self.stroke_pct) + step).clamp(10, 100) as u8;
+            self.stroke_dirty = true;
+        }
+        if f {
+            self.set_fullscreen(context, !self.video_view.fullscreen);
+        }
+    }
+
+    /// Video with the speed bar beside it, then the transport controls.
+    fn video_block(&mut self, ui: &mut egui::Ui, height: f32) {
+        let width = ui.available_width() - 64.0;
+        ui.horizontal(|ui| {
+            self.video_view.ui(ui, egui::vec2(width, height));
+            self.speed_bar(ui, height);
+        });
+        self.transport(ui);
+    }
+
+    fn sync_video(&mut self) {
+        let video = PathBuf::from(self.video.trim());
+        let loaded = self.status.loaded && video.is_absolute();
+        self.video_view.sync(
+            loaded.then_some(video.as_path()),
+            self.status.position_ms,
+            self.status.playing,
+        );
+    }
+
+    pub(crate) fn fullscreen(&self) -> bool {
+        self.video_view.fullscreen
+    }
+
+    /// Full-window video with the controls under it.
+    pub(crate) fn fullscreen_ui(&mut self, ui: &mut egui::Ui) {
+        self.sync_video();
+        let height = ui.available_height() - 64.0;
+        self.video_block(ui, height);
+    }
+
     pub(crate) fn ui(&mut self, ui: &mut egui::Ui, consent: &Path, project: Option<&ProjectId>) {
-        ui.heading("Video + Handy player");
-        ui.label("Pulsar controls the video, audio and script. Video opens in an mpv window.");
-        ui.small("Drop local files here, or paste their absolute paths. No model is needed.");
+        self.sync_video();
+        let width = ui.available_width() - 64.0;
+        let height = (width * 9.0 / 16.0).min(ui.available_height() * 0.62).max(160.0);
+        self.video_block(ui, height);
+        ui.small("Double-click the video for fullscreen. Drop files here, or open them from Library → Videos.");
         for file in ui.input(|input| input.raw.dropped_files.clone()) {
             if let Some(path) = file.path {
                 if path
@@ -310,8 +654,9 @@ impl PlayerPanel {
                 }
             }
         }
+        self.poll_picker();
         egui::Grid::new("desktop-player-files")
-            .num_columns(2)
+            .num_columns(3)
             .spacing([12.0, 8.0])
             .show(ui, |ui| {
                 ui.label("Local video");
@@ -326,6 +671,12 @@ impl PlayerPanel {
                 {
                     self.script = adjacent_script(&self.video);
                 }
+                if ui
+                    .add_enabled(self.picking.is_none(), egui::Button::new("📂 Browse…"))
+                    .clicked()
+                {
+                    self.pick(false);
+                }
                 ui.end_row();
                 ui.label("Funscript");
                 if ui
@@ -337,6 +688,12 @@ impl PlayerPanel {
                     .changed()
                 {
                     self.auto_script = self.script.trim().is_empty();
+                }
+                if ui
+                    .add_enabled(self.picking.is_none(), egui::Button::new("📂 Browse…"))
+                    .clicked()
+                {
+                    self.pick(true);
                 }
                 ui.end_row();
             });
@@ -416,6 +773,9 @@ impl PlayerPanel {
                 };
                 self.send(action, lane);
             }
+            ui.checkbox(&mut self.auto_enable, "Turn on automatically")
+                .on_hover_text("Enable the Handy whenever a video with a script opens");
+
             let state = if self.status.playing {
                 "Playing"
             } else if self.status.assistant_grant.is_some() {
@@ -619,6 +979,47 @@ fn worker(
     }
 }
 
+/// Ask the desktop (zenity, else kdialog) for a video or funscript file.
+fn choose_file(script: bool, start: Option<&Path>) -> Option<PathBuf> {
+    let (title, patterns) = if script {
+        ("Choose a funscript", "*.funscript *.json")
+    } else {
+        ("Choose a video", "*.mp4 *.mkv *.webm *.mov *.avi *.m4v *.wmv *.flv *.ts")
+    };
+    let mut zenity = std::process::Command::new("zenity");
+    zenity
+        .arg("--file-selection")
+        .arg(format!("--title={title}"))
+        .arg(format!("--file-filter={title} | {patterns}"))
+        .arg("--file-filter=All files | *");
+    if let Some(dir) = start {
+        zenity.arg(format!("--filename={}/", dir.display()));
+    }
+    let mut kdialog = std::process::Command::new("kdialog");
+    kdialog
+        .arg("--getopenfilename")
+        .arg(start.unwrap_or(Path::new(".")))
+        .arg(format!("{patterns}|{title}"));
+    for mut command in [zenity, kdialog] {
+        if let Ok(output) = command.stderr(std::process::Stdio::null()).output() {
+            let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            return (output.status.success() && !chosen.is_empty()).then(|| PathBuf::from(chosen));
+        }
+    }
+    None
+}
+
+/// 1:05 or 1:02:03.
+fn clock_text(ms: u64) -> String {
+    let seconds = ms / 1000;
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -651,6 +1052,16 @@ mod tests {
             next_id: 1,
             applied_id: 0,
             last_poll: Instant::now(),
+            auto_enable: true,
+            connection_key: None,
+            connection_sent: true,
+            queued: std::collections::VecDeque::new(),
+            video_view: pulsar_video::VideoView::new(),
+            stroke_pct: 100,
+            stroke_dirty: false,
+            scrub: None,
+            picking: None,
+            logged_error: None,
         };
 
         panel.send(DesktopPlaybackAction::Pause, Lane::Urgent);
