@@ -30,6 +30,43 @@ impl std::fmt::Debug for HandyConnectionKey {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClimaxMotion {
+    /// The whole stroke, at a constant speed.
+    Full,
+    /// Short strokes at the top.
+    Short,
+    /// The whole stroke, rising from half speed to full speed over 30 seconds.
+    Build,
+}
+
+/// Motion that replaces the script while the climax button is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClimaxPreset {
+    /// Up-and-down strokes per minute (30–240), still bounded by the speed cap.
+    pub strokes_per_min: u16,
+    pub motion: ClimaxMotion,
+}
+
+impl Default for ClimaxPreset {
+    fn default() -> Self {
+        Self {
+            strokes_per_min: 120,
+            motion: ClimaxMotion::Full,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoopRange {
+    pub start_ms: u64,
+    /// `None` loops at the end of the video.
+    pub end_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DesktopPlaybackAction {
@@ -47,6 +84,14 @@ pub enum DesktopPlaybackAction {
         max_speed: u16,
         min_pct: u8,
         max_pct: u8,
+    },
+    /// Repeat the video or a section of it; `None` turns looping off.
+    SetLoop {
+        range: Option<LoopRange>,
+    },
+    /// Replace the script with a preset motion; `None` returns to the script.
+    SetClimax {
+        preset: Option<ClimaxPreset>,
     },
     Open {
         video: PathBuf,
@@ -201,6 +246,23 @@ impl DesktopPlaybackAction {
             Self::SetStroke { percent } if !(10..=100).contains(percent) => {
                 return Err(ProtocolError::invalid("stroke must be between 10% and 100%"));
             }
+            Self::SetLoop { range: Some(range) }
+                if range.start_ms > 86_400_000
+                    || range
+                        .end_ms
+                        .is_some_and(|end| end > 86_400_000 || end < range.start_ms + 1_000) =>
+            {
+                return Err(ProtocolError::invalid(
+                    "A loop section must be at least 1 second long",
+                ));
+            }
+            Self::SetClimax {
+                preset: Some(preset),
+            } if !(30..=240).contains(&preset.strokes_per_min) => {
+                return Err(ProtocolError::invalid(
+                    "Climax speed must be between 30 and 240 strokes per minute",
+                ));
+            }
             Self::SetHandyConnection { connection_key } => {
                 HandyConnectionKey::new(connection_key.expose())?;
             }
@@ -240,6 +302,10 @@ pub struct DesktopPlaybackStatus {
     pub message: String,
     pub video_name: String,
     pub script_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_range: Option<LoopRange>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub climax: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_review: Option<DesktopMediaReview>,
 }
@@ -311,7 +377,7 @@ mod tests {
         .is_ok());
         assert!(DesktopPlaybackAction::Arm {
             enabled: true,
-            max_speed: 301,
+            max_speed: 401,
             min_pct: 0,
             max_pct: 100
         }
