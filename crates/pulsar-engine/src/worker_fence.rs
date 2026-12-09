@@ -381,9 +381,12 @@ impl WorkerFence {
             }
         };
         ensure!(
-            ledger.lease_device == meta.dev() && ledger.lease_inode == meta.ino(),
+            ledger.lease_inode == meta.ino(),
             "worker fence lease identity changed"
         );
+        // Device numbers are not stable across reboots (btrfs assigns them at mount),
+        // so only the inode identifies the lease; adopt the current number.
+        ledger.lease_device = meta.dev();
         if let Some(expected) = expected_scope {
             ensure!(
                 ledger.scope == expected,
@@ -392,6 +395,7 @@ impl WorkerFence {
         }
         ensure!(ledger.version >= minimum_version,
             "worker fence ledger is below its database requirement; staging ownership missing or downgraded");
+        creation::rebind_after_reboot(&directory, &mut ledger)?;
         // Validate the entire roster before any cleanup. Never signal a group here.
         for group in ledger.groups.values() {
             ensure!(

@@ -159,6 +159,24 @@ impl Roster {
     }
 }
 
+/// Cgroups and their processes cannot survive a reboot. When the recorded boot differs
+/// from the running one, drop the dead records and bind to the current parent.
+pub(super) fn rebind_after_reboot(directory: &Path, ledger: &mut Ledger) -> Result<()> {
+    let Some(roster) = &ledger.creation else {
+        return Ok(());
+    };
+    if roster.boot == boot()? {
+        return Ok(());
+    }
+    let mut next = ledger.clone();
+    next.groups.clear();
+    next.retired.clear();
+    next.creation = Some(Roster::capture()?);
+    save(directory, &next)?;
+    *ledger = next;
+    Ok(())
+}
+
 pub(super) fn recover(directory: &Path, ledger: &mut Ledger) -> Result<()> {
     let Some(roster) = &ledger.creation else {
         return Ok(());
