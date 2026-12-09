@@ -747,6 +747,14 @@ impl PlayerPanel {
                     .weak(),
             );
             ui.add_enabled_ui(self.status.loaded, |ui| self.loop_and_climax(ui));
+            if self.status.connected && self.status.bluetooth {
+                ui.label(egui::RichText::new("Handy: Bluetooth").color(egui::Color32::LIGHT_GREEN));
+            } else if self.status.connected {
+                ui.label(egui::RichText::new("Handy: internet (slow)").color(egui::Color32::YELLOW))
+                    .on_hover_text(
+                        "Pulsar keeps looking for the Handy over Bluetooth and switches when it finds it.",
+                    );
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = if self.video_view.fullscreen { "Exit fullscreen" } else { "⛶ Fullscreen" };
                 if ui.button(label).on_hover_text("F").clicked() {

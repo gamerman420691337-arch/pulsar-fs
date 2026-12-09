@@ -306,6 +306,9 @@ pub struct DesktopPlaybackStatus {
     pub loop_range: Option<LoopRange>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub climax: bool,
+    /// The Handy is on Bluetooth; otherwise a connected one goes through the cloud.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bluetooth: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_review: Option<DesktopMediaReview>,
 }
