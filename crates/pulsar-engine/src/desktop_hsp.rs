@@ -229,6 +229,11 @@ impl HspClient {
 
     /// Append a chunk. `tail` is the absolute zero-based stream index of the chunk's last point.
     pub fn add(&mut self, points: &[(u32, u8)], tail: u32) -> Result<()> {
+        self.add_points(points, tail, false)
+    }
+
+    /// `flush` drops everything still buffered on the device first; playback keeps running.
+    fn add_points(&mut self, points: &[(u32, u8)], tail: u32, flush: bool) -> Result<()> {
         if points.is_empty() || points.len() > MAX_ADD_POINTS {
             bail!("HSP add needs 1..={MAX_ADD_POINTS} points");
         }
@@ -239,7 +244,7 @@ impl HspClient {
         self.call(
             "PUT",
             "/hsp/add",
-            Some(json!({ "points": pts, "tail_point_stream_index": tail, "flush": false })),
+            Some(json!({ "points": pts, "tail_point_stream_index": tail, "flush": flush })),
         )?;
         Ok(())
     }
@@ -329,6 +334,30 @@ impl HspStream {
             self.count += take as u32;
             return Ok(());
         }
+    }
+
+    /// Swap the motion in one request while the device keeps playing.
+    pub fn replace(
+        &mut self,
+        client: &mut HspClient,
+        points: std::sync::Arc<Vec<(u32, u8)>>,
+        now_ms: u64,
+        until_ms: u64,
+    ) -> Result<()> {
+        let first = points
+            .partition_point(|p| u64::from(p.0) <= now_ms)
+            .saturating_sub(1);
+        let window = points[first..]
+            .iter()
+            .take_while(|p| u64::from(p.0) <= until_ms)
+            .count();
+        let take = window.max(2).min(MAX_ADD_POINTS).min(points.len() - first);
+        let count = self.count + take as u32;
+        client.add_points(&points[first..first + take], count - 1, true)?;
+        self.points = points;
+        self.next = first + take;
+        self.count = count;
+        Ok(())
     }
 
     pub fn loaded_until(&self, until_ms: u64) -> bool {
