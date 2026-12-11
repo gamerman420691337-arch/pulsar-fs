@@ -3,6 +3,7 @@
     uv run --no-project --with numpy --with scipy --with opencv-python-headless python -I scripts/proto/combine.py
 """
 import hashlib
+import os
 import json
 import sys
 from concurrent.futures import ProcessPoolExecutor
@@ -21,6 +22,35 @@ PARTNERS = ["face", "hand", "pussy", "butt", "anus", "breast"]
 WIN = 8  # s
 
 
+def lk_flow(a, b):
+    """Pulsar's Rust flow: 3-level pyramid Lucas-Kanade, 7x7 box window, 2 steps per level."""
+    A, B = [a.astype(np.float32)], [b.astype(np.float32)]
+    for _ in range(2):
+        A.append(cv2.resize(A[-1], (A[-1].shape[1] // 2, A[-1].shape[0] // 2), interpolation=cv2.INTER_AREA))
+        B.append(cv2.resize(B[-1], (B[-1].shape[1] // 2, B[-1].shape[0] // 2), interpolation=cv2.INTER_AREA))
+    u = np.zeros(A[-1].shape, np.float32); v = np.zeros_like(u)
+    for lv in range(len(A) - 1, -1, -1):
+        p0, p1 = A[lv], B[lv]
+        h, w = p0.shape
+        if u.shape != p0.shape:
+            u = cv2.resize(u, (w, h), interpolation=cv2.INTER_NEAREST) * 2
+            v = cv2.resize(v, (w, h), interpolation=cv2.INTER_NEAREST) * 2
+        gx, gy = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+        for _ in range(2):
+            wb = cv2.remap(p1, gx + u, gy + v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            ix = (np.roll(p0, -1, 1) - np.roll(p0, 1, 1) + np.roll(wb, -1, 1) - np.roll(wb, 1, 1)) * .25
+            iy = (np.roll(p0, -1, 0) - np.roll(p0, 1, 0) + np.roll(wb, -1, 0) - np.roll(wb, 1, 0)) * .25
+            it = wb - p0
+            box = lambda z: cv2.boxFilter(z, -1, (7, 7), normalize=False)
+            sxx, sxy, syy, sxt, syt = box(ix * ix) + .05, box(ix * iy), box(iy * iy) + .05, box(ix * it), box(iy * it)
+            det = sxx * syy - sxy * sxy
+            ok = np.abs(det) > 1e-6
+            det = np.where(ok, det, 1)
+            u = np.clip(u - np.where(ok, (syy * sxt - sxy * syt) / det, 0), -30, 30)
+            v = np.clip(v - np.where(ok, (-sxy * sxt + sxx * syt) / det, 0), -30, 30)
+    return np.stack([u, v], -1)
+
+
 def flows(clip, rois, n):
     """Per region: mean vertical flow minus the frame median."""
     cap = cv2.VideoCapture(clip)
@@ -37,7 +67,7 @@ def flows(clip, rois, n):
                 if np.isnan(r[f, 0]):
                     continue
                 if fl is None:
-                    fl = cv2.calcOpticalFlowFarneback(prev, g, None, .5, 3, 15, 3, 5, 1.2, 0)
+                    fl = lk_flow(prev, g) if os.environ.get('LK') else cv2.calcOpticalFlowFarneback(prev, g, None, .5, 3, 15, 3, 5, 1.2, 0)
                     base = np.median(fl[..., 1])
                 x1, y1, x2, y2 = (np.clip(r[f], 0, 1) * [320, 180, 320, 180]).astype(int)
                 if x2 > x1 + 2 and y2 > y1 + 2:
@@ -151,6 +181,11 @@ def job(arg):
     key = hashlib.sha256(f"{ref['video']}|{start}|60".encode()).hexdigest()[:12]
     d = np.load(ROOT + 'detections/' + key + '.npz')
     boxes, n, fps = d['boxes'], int(d['frames']), float(d['fps'])
+    hold = int(os.environ.get('HOLD', '1'))
+    if hold > 1:  # detect every `hold` frames, reuse the boxes in between (as Pulsar does)
+        kept = boxes[boxes[:, 0] % hold == 0]
+        boxes = np.concatenate([kept + np.array([k, 0, 0, 0, 0, 0, 0], np.float32) for k in range(hold)])
+        boxes = boxes[boxes[:, 0] < n]
     cands, contact, has_penis = candidates(boxes, n, fps, ROOT + 'clips/' + key + '.mp4')
     pos, picks = combine_contact(cands, contact, has_penis, n, fps)
     t = np.arange(0, 60, S.STEP)
