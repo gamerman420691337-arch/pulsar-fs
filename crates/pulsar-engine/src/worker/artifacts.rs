@@ -104,7 +104,7 @@ fn discover_onnx_runtime(
         Err(error) => return Err(error.into()),
     }
     // A runtime installed beside the default model: <data dir>/pulsar/runtimes.
-    let data = std::env::var_os("XDG_DATA_HOME")
+    let data = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
     Ok(data

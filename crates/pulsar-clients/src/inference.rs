@@ -16,7 +16,7 @@ pub(crate) fn default_detector() -> Option<std::path::PathBuf> {
     let path = std::env::var_os("PULSAR_DETECTOR_MODEL")
         .map(std::path::PathBuf::from)
         .or_else(|| {
-            let data = std::env::var_os("XDG_DATA_HOME")
+            let data = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty())
                 .map(std::path::PathBuf::from)
                 .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")))?;
             Some(data.join("pulsar/models/FunGen-12n-pov-1.1.0.onnx"))
