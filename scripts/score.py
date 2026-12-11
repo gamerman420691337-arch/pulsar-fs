@@ -181,7 +181,7 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     rows = []
     # A private engine, so scoring never touches the real library or a Handy.
-    with tempfile.TemporaryDirectory(prefix="pulsar-score-", dir="/mnt/4tb/tmp") as state:
+    with tempfile.TemporaryDirectory(prefix="pulsar-score-", dir="/tmp") as state:
         env = {k: v for k, v in os.environ.items() if not k.startswith("HANDY_")}
         env.update(PULSAR_STATE_DIR=state, PULSAR_NO_BLUETOOTH="1")
         log = open(work / "engine.log", "w")

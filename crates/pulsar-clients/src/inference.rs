@@ -6,6 +6,24 @@ use std::{fs::OpenOptions, io::Read, path::Path};
 
 /// Choose dimensions only when authoring a new request. Persisted requests keep
 /// their concrete dimensions; the worker still owns view fitting and validation.
+/// The FunGen anatomy detector (10 classes) when installed: PULSAR_DETECTOR_MODEL,
+/// else `<data dir>/pulsar/models/FunGen-12n-pov-1.1.0.onnx`. Generation uses it
+/// unless another model is chosen; PULSAR_NO_DEFAULT_MODEL turns it off.
+pub(crate) fn default_detector() -> Option<std::path::PathBuf> {
+    if std::env::var_os("PULSAR_NO_DEFAULT_MODEL").is_some() {
+        return None;
+    }
+    let path = std::env::var_os("PULSAR_DETECTOR_MODEL")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            let data = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")))?;
+            Some(data.join("pulsar/models/FunGen-12n-pov-1.1.0.onnx"))
+        })?;
+    path.is_file().then_some(path)
+}
+
 pub(crate) fn generation_analysis_dimensions(
     input: Option<&ModelInputContract>,
     width: Option<u32>,
@@ -13,6 +31,8 @@ pub(crate) fn generation_analysis_dimensions(
 ) -> (u32, u32) {
     let defaults = match input {
         Some(input) if input.decoder == DetectorDecoder::TemporalScriptPosition => (64, 64),
+        // FunGen anatomy models: unsquashed 16:9 frames, padded for the model.
+        Some(input) if input.class_count == 10 && input.decoder == DetectorDecoder::YoloChannelMajor => (640, 360),
         Some(input) => (input.width, input.height),
         None => (320, 180),
     };

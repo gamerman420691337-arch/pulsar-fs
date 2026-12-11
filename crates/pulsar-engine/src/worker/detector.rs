@@ -68,11 +68,17 @@ impl Detector {
             bail!("unsupported model contract: require bounded RGB NCHW YOLO channel-major input/output");
         }
         let session = super::model_session::ModelSession::cpu(model, runtime, threads)?;
+        // FunGen anatomy models (10 classes) were trained on padded, unsquashed frames.
+        let fungen = contract.class_count == 10;
         Ok(Self {
             session,
             contract: contract.clone(),
-            resize: InferenceResize::Stretch,
-            padding_byte: 0,
+            resize: if fungen {
+                InferenceResize::Letterbox
+            } else {
+                InferenceResize::Stretch
+            },
+            padding_byte: if fungen { 114 } else { 0 },
             score_threshold: 0.25,
         })
     }
@@ -145,8 +151,17 @@ impl Detector {
         Ok(Self {
             session: super::model_session::ModelSession::from_request_at(request, deadline)?,
             contract: contract.clone(),
-            resize: profile.preprocessing.resize,
-            padding_byte: profile.preprocessing.padding_byte,
+            // FunGen anatomy models (10 classes) were trained on padded, unsquashed frames.
+            resize: if contract.class_count == 10 {
+                InferenceResize::Letterbox
+            } else {
+                profile.preprocessing.resize
+            },
+            padding_byte: if contract.class_count == 10 {
+                114
+            } else {
+                profile.preprocessing.padding_byte
+            },
             score_threshold,
         })
     }
