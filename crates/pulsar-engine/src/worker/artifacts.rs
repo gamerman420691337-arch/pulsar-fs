@@ -99,10 +99,17 @@ fn discover_onnx_runtime(
         .context("executable has no parent directory")?;
     let bundled = parent.join("runtimes").join(name);
     match std::fs::symlink_metadata(&bundled) {
-        Ok(_) => Ok(Some(bundled)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+        Ok(_) => return Ok(Some(bundled)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
+    // A runtime installed beside the default model: <data dir>/pulsar/runtimes.
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+    Ok(data
+        .map(|d| d.join("pulsar/runtimes").join(name))
+        .filter(|p| p.is_file()))
 }
 
 fn discover(variable: &str, name: &str) -> Result<PathBuf> {
