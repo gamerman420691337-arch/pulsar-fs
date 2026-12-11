@@ -300,11 +300,64 @@ fn moving_average(x: &[f64], k: usize) -> Vec<f64> {
         .collect()
 }
 
-/// Keep roughly 0.5-5 Hz: remove the 2 s average, then smooth over 0.1 s.
+/// Keep 0.5-5 Hz: second-order Butterworth high- and low-pass, run forwards and
+/// backwards so strokes are not delayed.
 fn band(x: &[f64], fps: f64) -> Vec<f64> {
-    let slow = moving_average(x, ((2.0 * fps) as usize).max(3));
-    let fast: Vec<f64> = x.iter().zip(slow).map(|(v, s)| v - s).collect();
-    moving_average(&fast, ((0.1 * fps) as usize).max(1))
+    let high = biquad(0.5, fps, true);
+    let low = biquad(5.0_f64.min(fps * 0.45), fps, false);
+    filtfilt(&filtfilt(x, high), low)
+}
+
+/// RBJ cookbook biquad coefficients (b0, b1, b2, a1, a2), Q = 1/sqrt(2).
+fn biquad(cutoff: f64, fps: f64, high: bool) -> [f64; 5] {
+    let w = 2.0 * std::f64::consts::PI * cutoff / fps;
+    let (sin, cos) = w.sin_cos();
+    let alpha = sin / std::f64::consts::SQRT_2;
+    let a0 = 1.0 + alpha;
+    let (b0, b1) = if high {
+        ((1.0 + cos) / 2.0, -(1.0 + cos))
+    } else {
+        ((1.0 - cos) / 2.0, 1.0 - cos)
+    };
+    [b0 / a0, b1 / a0, b0 / a0, -2.0 * cos / a0, (1.0 - alpha) / a0]
+}
+
+fn filtfilt(x: &[f64], c: [f64; 5]) -> Vec<f64> {
+    let n = x.len();
+    if n < 2 {
+        return x.to_vec();
+    }
+    // Odd extension at both ends to settle the filter before real samples.
+    let pad = (n - 1).min(64);
+    let mut ext = Vec::with_capacity(n + 2 * pad);
+    ext.extend((1..=pad).rev().map(|i| 2.0 * x[0] - x[i]));
+    ext.extend_from_slice(x);
+    ext.extend((1..=pad).map(|i| 2.0 * x[n - 1] - x[n - 1 - i]));
+    let run = |v: &mut Vec<f64>| {
+        let (mut x1, mut x2, mut y1, mut y2) = (v[0], v[0], v[0], v[0]);
+        let gain = (c[0] + c[1] + c[2]) / (1.0 + c[3] + c[4]);
+        if gain.abs() < 1e-9 {
+            y1 = 0.0;
+            y2 = 0.0;
+        } else {
+            y1 *= gain;
+            y2 *= gain;
+        }
+        for s in v.iter_mut() {
+            let x0 = *s;
+            let y0 = c[0] * x0 + c[1] * x1 + c[2] * x2 - c[3] * y1 - c[4] * y2;
+            x2 = x1;
+            x1 = x0;
+            y2 = y1;
+            y1 = y0;
+            *s = y0;
+        }
+    };
+    run(&mut ext);
+    ext.reverse();
+    run(&mut ext);
+    ext.reverse();
+    ext[pad..pad + n].to_vec()
 }
 
 /// How clearly a stretch repeats: its highest autocorrelation at a 0.2-2.5 s lag.
@@ -369,22 +422,95 @@ pub struct FlowField {
     pub v: Vec<f32>,
 }
 
-/// Dense Lucas-Kanade flow with a 7x7 window (from the old Pulsar tracker).
+/// Dense Lucas-Kanade flow, 7x7 window, refined coarse to fine over three
+/// levels so fast strokes are not lost (the old Pulsar tracker's solver, plus a pyramid).
 pub fn dense_flow(p0: &[u8], p1: &[u8], width: usize, height: usize) -> FlowField {
     let size = width * height;
     let mut field = FlowField { width, height, u: vec![0.0; size], v: vec![0.0; size] };
-    if width < 3 || height < 3 || p0.len() < size || p1.len() < size {
+    if width < 12 || height < 12 || p0.len() < size || p1.len() < size {
         return field;
+    }
+    let mut a = vec![(p0[..size].iter().map(|&p| f32::from(p)).collect::<Vec<_>>(), width, height)];
+    let mut b = vec![(p1[..size].iter().map(|&p| f32::from(p)).collect::<Vec<_>>(), width, height)];
+    for _ in 0..2 {
+        let (img, w, h) = a.last().unwrap();
+        let next = down(img, *w, *h);
+        let (img, w, h) = b.last().unwrap();
+        let other = down(img, *w, *h);
+        a.push(next);
+        b.push(other);
+    }
+    let (_, cw, ch) = a[a.len() - 1];
+    let (mut u, mut v) = (vec![0.0f32; cw * ch], vec![0.0f32; cw * ch]);
+    for level in (0..a.len()).rev() {
+        let (img0, w, h) = &a[level];
+        let (img1, _, _) = &b[level];
+        if level + 1 < a.len() {
+            let (_, pw, ph) = &a[level + 1];
+            (u, v) = up(&u, &v, *pw, *ph, *w, *h);
+        }
+        for _ in 0..2 {
+            lk_step(img0, img1, *w, *h, &mut u, &mut v);
+        }
+    }
+    field.u = u;
+    field.v = v;
+    field
+}
+
+fn down(img: &[f32], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
+    let (nw, nh) = (w / 2, h / 2);
+    let mut out = vec![0.0; nw * nh];
+    for y in 0..nh {
+        for x in 0..nw {
+            let i = 2 * y * w + 2 * x;
+            out[y * nw + x] = (img[i] + img[i + 1] + img[i + w] + img[i + w + 1]) * 0.25;
+        }
+    }
+    (out, nw, nh)
+}
+
+fn up(u: &[f32], v: &[f32], w: usize, h: usize, nw: usize, nh: usize) -> (Vec<f32>, Vec<f32>) {
+    let (mut uu, mut vv) = (vec![0.0; nw * nh], vec![0.0; nw * nh]);
+    for y in 0..nh {
+        for x in 0..nw {
+            let i = (y / 2).min(h - 1) * w + (x / 2).min(w - 1);
+            uu[y * nw + x] = u[i] * 2.0;
+            vv[y * nw + x] = v[i] * 2.0;
+        }
+    }
+    (uu, vv)
+}
+
+fn sample(img: &[f32], w: usize, h: usize, x: f32, y: f32) -> f32 {
+    let x = x.clamp(0.0, (w - 1) as f32);
+    let y = y.clamp(0.0, (h - 1) as f32);
+    let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+    let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+    let top = img[y0 * w + x0] * (1.0 - fx) + img[y0 * w + x1] * fx;
+    let bottom = img[y1 * w + x0] * (1.0 - fx) + img[y1 * w + x1] * fx;
+    top * (1.0 - fy) + bottom * fy
+}
+
+/// One Lucas-Kanade update of (u, v) against `p1` warped by the current flow.
+fn lk_step(p0: &[f32], p1: &[f32], width: usize, height: usize, u: &mut [f32], v: &mut [f32]) {
+    let size = width * height;
+    let mut warped = vec![0.0f32; size];
+    for y in 0..height {
+        for x in 0..width {
+            let i = y * width + x;
+            warped[i] = sample(p1, width, height, x as f32 + u[i], y as f32 + v[i]);
+        }
     }
     // Products of gradients: xx, xy, yy, xt, yt.
     let mut prod = vec![[0.0f32; 5]; size];
     for y in 1..height - 1 {
         for x in 1..width - 1 {
             let i = y * width + x;
-            let g = |p: &[u8], a: usize, b: usize| f32::from(p[a]) - f32::from(p[b]);
-            let ix = (g(p0, i + 1, i - 1) + g(p1, i + 1, i - 1)) * 0.25;
-            let iy = (g(p0, i + width, i - width) + g(p1, i + width, i - width)) * 0.25;
-            let it = f32::from(p1[i]) - f32::from(p0[i]);
+            let ix = (p0[i + 1] - p0[i - 1] + warped[i + 1] - warped[i - 1]) * 0.25;
+            let iy = (p0[i + width] - p0[i - width] + warped[i + width] - warped[i - width]) * 0.25;
+            let it = warped[i] - p0[i];
             prod[i] = [ix * ix, ix * iy, iy * iy, ix * it, iy * it];
         }
     }
@@ -395,8 +521,8 @@ pub fn dense_flow(p0: &[u8], p1: &[u8], width: usize, height: usize) -> FlowFiel
             let (a, b) = (x.saturating_sub(r).max(1), (x + r).min(width - 2));
             let mut s = [0.0f32; 5];
             for k in a..=b {
-                for (acc, v) in s.iter_mut().zip(prod[y * width + k]) {
-                    *acc += v;
+                for (acc, p) in s.iter_mut().zip(prod[y * width + k]) {
+                    *acc += p;
                 }
             }
             horizontal[y * width + x] = s;
@@ -408,20 +534,19 @@ pub fn dense_flow(p0: &[u8], p1: &[u8], width: usize, height: usize) -> FlowFiel
         for x in 1..width - 1 {
             let mut s = [0.0f32; 5];
             for ny in a..=b {
-                for (acc, v) in s.iter_mut().zip(horizontal[ny * width + x]) {
-                    *acc += v;
+                for (acc, p) in s.iter_mut().zip(horizontal[ny * width + x]) {
+                    *acc += p;
                 }
             }
             let (sxx, sxy, syy, sxt, syt) = (s[0] + lambda, s[1], s[2] + lambda, s[3], s[4]);
             let det = sxx * syy - sxy * sxy;
             if det.abs() > 1e-6 {
                 let i = y * width + x;
-                field.u[i] = (-(syy * sxt - sxy * syt) / det).clamp(-30.0, 30.0);
-                field.v[i] = (-(-sxy * sxt + sxx * syt) / det).clamp(-30.0, 30.0);
+                u[i] = (u[i] - (syy * sxt - sxy * syt) / det).clamp(-30.0, 30.0);
+                v[i] = (v[i] - (-sxy * sxt + sxx * syt) / det).clamp(-30.0, 30.0);
             }
         }
     }
-    field
 }
 
 /// Median vertical flow over a sparse grid: the camera's own motion.
