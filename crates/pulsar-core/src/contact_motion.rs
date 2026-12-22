@@ -194,7 +194,8 @@ impl ContactMotion {
         let k = ((2.0 * fps) as usize).max(1);
         let power: Vec<f64> = y.iter().map(|v| v * v).collect();
         let env = moving_average(&power, k);
-        y.iter()
+        let pos: Vec<f64> = y
+            .iter()
             .zip(env)
             .map(|(v, p)| {
                 let scale = p.sqrt() * std::f64::consts::SQRT_2;
@@ -204,7 +205,9 @@ impl ContactMotion {
                     (0.5 + 0.45 * v / scale).clamp(0.0, 1.0)
                 }
             })
-            .collect()
+            .collect();
+        let times: Vec<f64> = self.frames.iter().map(|f| f.time_s).collect();
+        smooth_reversals(&times, &pos, MIN_STROKE)
     }
 }
 
@@ -274,6 +277,56 @@ fn fraction(flags: &[bool]) -> f64 {
     } else {
         flags.iter().filter(|f| **f).count() as f64 / flags.len() as f64
     }
+}
+
+/// Smallest stroke kept, as a share of full travel; smaller back-and-forth moves are noise.
+pub const MIN_STROKE: f64 = 0.15;
+
+/// Drop reversals smaller than `min`: a turn counts only once the signal has moved `min`
+/// back from its last extreme. The kept turning points are joined by straight lines.
+pub fn smooth_reversals(times: &[f64], pos: &[f64], min: f64) -> Vec<f64> {
+    let n = pos.len();
+    if n < 3 || times.len() != n {
+        return pos.to_vec();
+    }
+    let mut keep = vec![0];
+    let mut ext = 0;
+    let mut dir = 0.0_f64;
+    for i in 1..n {
+        let d = pos[i] - pos[ext];
+        if dir == 0.0 {
+            if d.abs() >= min {
+                dir = d.signum();
+                ext = i;
+            } else if d.abs() > 0.0 && (pos[i] - pos[0]).abs() >= (pos[ext] - pos[0]).abs() {
+                ext = i;
+            }
+        } else if d * dir >= 0.0 {
+            ext = i;
+        } else if -d * dir >= min {
+            keep.push(ext);
+            dir = -dir;
+            ext = i;
+        }
+    }
+    keep.push(ext);
+    keep.push(n - 1);
+    keep.dedup();
+    let mut out = Vec::with_capacity(n);
+    let mut j = 0;
+    for i in 0..n {
+        while j + 1 < keep.len() - 1 && keep[j + 1] <= i {
+            j += 1;
+        }
+        let (a, b) = (keep[j], keep[(j + 1).min(keep.len() - 1)]);
+        if b == a || times[b] <= times[a] {
+            out.push(pos[a]);
+        } else {
+            let f = ((times[i] - times[a]) / (times[b] - times[a])).clamp(0.0, 1.0);
+            out.push(pos[a] + (pos[b] - pos[a]) * f);
+        }
+    }
+    out
 }
 
 fn hann(k: usize, len: usize) -> f64 {
@@ -576,6 +629,19 @@ fn region_v(flow: &FlowField, b: [f32; 4], base: f32) -> Option<f32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn drops_small_reversals_and_keeps_strokes() {
+        let times: Vec<f64> = (0..300).map(|i| i as f64 / 30.0).collect();
+        let pos: Vec<f64> = times
+            .iter()
+            .enumerate()
+            .map(|(i, t)| 0.5 + 0.4 * (t * std::f64::consts::TAU).sin() + if i % 2 == 0 { 0.04 } else { -0.04 })
+            .collect();
+        let out = super::smooth_reversals(&times, &pos, super::MIN_STROKE);
+        let turns = out.windows(3).filter(|w| (w[1] - w[0]) * (w[2] - w[1]) < 0.0).count();
+        assert!((18..=22).contains(&turns), "{turns} turns");
+    }
+
     use super::*;
 
     #[test]
