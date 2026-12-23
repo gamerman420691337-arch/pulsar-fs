@@ -3436,6 +3436,7 @@ name = "pulsar"
 version = "0.8.0"
 dependencies = [
  "anyhow",
+ "libc",
  "pulsar-clients",
  "pulsar-core",
  "pulsar-engine",

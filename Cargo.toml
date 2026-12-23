@@ -35,6 +35,9 @@ pulsar-protocol = { path = "crates/pulsar-protocol" }
 pulsar-engine = { path = "crates/pulsar-engine" }
 pulsar-clients = { path = "crates/pulsar-clients" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
 tempfile = "3"
