@@ -6,7 +6,7 @@ use crate::device_control_session::{
 };
 use anyhow::{ensure, Context, Result};
 use pulsar_protocol::{
-    DesktopMediaReview, DesktopPlaybackAction as Action, DesktopPlaybackStatus as Status,
+    ClimaxMotion, ClimaxPreset, LoopRange, DesktopMediaReview, DesktopPlaybackAction as Action, DesktopPlaybackStatus as Status,
     EffectReview, ErrorCode, ProtocolError, RoleplayConsentDocument, RoleplayEffect,
     RoleplayEffectApproval, RoleplayEffectScope, SessionId,
 };
@@ -371,12 +371,53 @@ struct Player {
     /// Direct Bluetooth link (preferred over the cloud when found).
     ble: Option<crate::desktop_ble::BleLink>,
     ble_on: bool,
+    ble_search: Option<std::sync::mpsc::Receiver<Option<crate::desktop_ble::BleLink>>>,
+    last_ble_search: Instant,
     last_ble_sync: Instant,
     playing: bool,
     max_speed: u16,
     min_pct: u8,
     max_pct: u8,
     sync_offset_ms: i16,
+    looping: Option<LoopRange>,
+    /// Playback reached the loop end; the supervisor jumps back.
+    loop_due: bool,
+    climax: Option<Climax>,
+}
+
+struct Climax {
+    preset: ClimaxPreset,
+    /// Video time at which it started; a build-up rises from here.
+    anchor_ms: i64,
+    duration_ms: u64,
+}
+
+/// The climax motion over the whole video, as script actions.
+fn climax_actions(climax: &Climax, max_speed: u16) -> Vec<(i64, i32)> {
+    let (low, high) = match climax.preset.motion {
+        ClimaxMotion::Short => (55, 100),
+        ClimaxMotion::Full | ClimaxMotion::Build => (0, 100),
+    };
+    let wanted = 30_000.0 / f64::from(climax.preset.strokes_per_min.max(1));
+    // The whole stroke always fits inside the speed cap: slower, never shorter.
+    let fastest = f64::from(high - low) * 1000.0 / f64::from(max_speed.max(1));
+    let end = climax.duration_ms.min(86_400_000) as f64;
+    let mut actions = Vec::new();
+    let (mut at, mut up) = (0.0_f64, false);
+    loop {
+        actions.push((at as i64, if up { high } else { low }));
+        if at >= end {
+            return actions;
+        }
+        let rate = match climax.preset.motion {
+            ClimaxMotion::Build => {
+                (0.5 + (at - climax.anchor_ms as f64) / 60_000.0).clamp(0.5, 1.0)
+            }
+            _ => 1.0,
+        };
+        at += (wanted / rate).max(fastest).ceil();
+        up = !up;
+    }
 }
 impl Default for Player {
     fn default() -> Self {
@@ -403,12 +444,17 @@ impl Default for Player {
             stroke_pct: 100,
             ble: None,
             ble_on: false,
+            ble_search: None,
+            last_ble_search: Instant::now(),
             last_ble_sync: Instant::now(),
             playing: false,
             max_speed: 400,
             min_pct: 0,
             max_pct: 100,
             sync_offset_ms: 0,
+            looping: None,
+            loop_due: false,
+            climax: None,
         }
     }
 }
@@ -429,6 +475,9 @@ impl Player {
         }
         if disarm {
             self.ble_on = false;
+            if self.climax.take().is_some() {
+                self.points();
+            }
         }
         let video = self.mpv.as_mut().map(|m| m.pause(true)).transpose();
         let device = self.hsp.as_mut().map(|h| h.stop()).transpose();
@@ -451,6 +500,9 @@ impl Player {
         self.reviewed_media = None;
         self.active_media_consent = None;
         self.raw.clear();
+        self.climax = None;
+        self.looping = None;
+        self.loop_due = false;
         self.points = Arc::new(Vec::new());
         self.limits_applied = false;
     }
@@ -463,13 +515,20 @@ impl Player {
         self.reviewed_media = None;
         self.active_media_consent = None;
         self.raw.clear();
+        self.climax = None;
+        self.looping = None;
+        self.loop_due = false;
         self.points = Arc::new(Vec::new());
         self.limits_applied = false;
     }
 
     fn points(&mut self) {
+        let climax = self
+            .climax
+            .as_ref()
+            .map(|climax| climax_actions(climax, self.max_speed));
         let (points, limits_applied) = build_points(
-            &self.raw,
+            climax.as_deref().unwrap_or(&self.raw),
             self.max_speed,
             self.min_pct as f32,
             self.max_pct as f32,
@@ -485,6 +544,145 @@ impl Player {
             end
         }
     }
+    /// Turn the climax motion on or off, without interrupting the video where possible.
+    fn set_climax(
+        &mut self,
+        preset: Option<ClimaxPreset>,
+        shared: &Shared,
+        epoch: u64,
+    ) -> Result<()> {
+        let state = self.mpv.as_mut().context("Open a video first")?.state()?;
+        self.climax = preset.map(|preset| Climax {
+            preset,
+            // Adjusting the preset keeps a running build-up going.
+            anchor_ms: self
+                .climax
+                .as_ref()
+                .map_or(state.position_ms as i64, |old| old.anchor_ms),
+            duration_ms: state.duration_ms,
+        });
+        self.points();
+        self.refresh_motion(state.position_ms, shared, epoch)
+    }
+
+    /// Hand changed points to a running Handy without interrupting the video.
+    fn refresh_motion(&mut self, position: u64, shared: &Shared, epoch: u64) -> Result<()> {
+        if !self.playing || !self.device_on() {
+            return Ok(());
+        }
+        let end = self.end_ms();
+        if end != 0 && position >= end && self.looping.is_none() {
+            // Back to a script that has already finished.
+            return self.stop(false);
+        }
+        if self.ble_on {
+            if let Some(ble) = &self.ble {
+                if self.points.is_empty() {
+                    ble.stop();
+                } else {
+                    ble.play(
+                        self.points.clone(),
+                        position as i64 - i64::from(self.sync_offset_ms),
+                    );
+                    self.last_ble_sync = Instant::now();
+                }
+            }
+            return Ok(());
+        }
+        shared.check_device_session(epoch, self.armed_until, Instant::now())?;
+        if self.points.is_empty() {
+            self.stream = None;
+            return self.hsp.as_mut().map_or(Ok(()), |hsp| hsp.stop());
+        }
+        let points = self.cloud_points();
+        if let (Some(stream), Some(hsp)) = (self.stream.as_mut(), self.hsp.as_mut()) {
+            return stream.replace(hsp, points, position, position + AHEAD_MS);
+        }
+        self.stop(false)?;
+        self.play(shared, epoch)
+    }
+
+    /// Points in video time, for the cloud stream.
+    fn cloud_points(&mut self) -> Arc<Vec<(u32, u8)>> {
+        if self.sync_offset_ms == 0 {
+            return self.points.clone();
+        }
+        let (points, limited) = limit_quantized_rate(
+            offset_points(&self.points, self.sync_offset_ms),
+            self.max_speed,
+        );
+        self.limits_applied |= limited;
+        Arc::new(points)
+    }
+
+    /// While on the slower cloud link, look for the Handy over Bluetooth and move to it.
+    fn upgrade_to_bluetooth(&mut self, position: u64) {
+        let wanted = self.hsp.is_some()
+            && !self.ble_on
+            && self.assistant_grant.is_none()
+            && !cfg!(test)
+            && std::env::var_os("PULSAR_NO_BLUETOOTH").is_none();
+        if self.ble_search.is_none() && wanted && self.last_ble_search.elapsed().as_secs() >= 10 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let started = thread::Builder::new()
+                .name("pulsar-handy-scan".into())
+                .spawn(move || {
+                    let link = crate::desktop_ble::BleLink::connect(Duration::from_secs(8));
+                    let _ = tx.send(link.ok());
+                });
+            if started.is_ok() {
+                self.ble_search = Some(rx);
+            }
+        }
+        let Some(result) = self.ble_search.as_ref().map(|rx| rx.try_recv()) else {
+            return;
+        };
+        if matches!(result, Err(std::sync::mpsc::TryRecvError::Empty)) {
+            return;
+        }
+        self.ble_search = None;
+        self.last_ble_search = Instant::now();
+        let Ok(Some(ble)) = result else { return };
+        if wanted && ble.connected() {
+            self.hsp = None;
+            self.stream = None;
+            // Stop first: the next Play then takes the device out of cloud mode again.
+            ble.stop();
+            let (low, high) = stroke_window(self.stroke_pct);
+            ble.set_stroke(low, high);
+            if self.playing && !self.points.is_empty() {
+                ble.play(
+                    self.points.clone(),
+                    position as i64 - i64::from(self.sync_offset_ms),
+                );
+                self.last_ble_sync = Instant::now();
+            }
+            self.ble_on = true;
+        }
+        self.ble = Some(ble);
+    }
+
+    fn loop_back(&mut self, shared: &Shared, epoch: u64) -> Result<()> {
+        let Some(range) = self.looping else {
+            return Ok(());
+        };
+        // Bluetooth picks up the new position by itself; stopping would add a pause.
+        if !self.ble_on {
+            self.stop(false)?;
+        }
+        let mpv = self.mpv.as_mut().context("Open a video first")?;
+        let from = mpv.state()?.position_ms;
+        if mpv.seek(range.start_ms).is_err() {
+            mpv.seek(range.start_ms)?;
+        }
+        if let Some(climax) = self.climax.as_mut() {
+            // A build-up carries on across the jump.
+            climax.anchor_ms += range.start_ms as i64 - from as i64;
+            self.points();
+        }
+        self.play(shared, epoch)
+    }
+
     fn play(&mut self, shared: &Shared, epoch: u64) -> Result<()> {
         if let Some(consent) = &self.active_media_consent {
             consent.check()?;
@@ -492,7 +690,14 @@ impl Player {
         if let Some(grant) = &self.assistant_grant {
             grant.consent.check()?;
         }
-        let script_end = self.end_ms();
+        // A loop runs to its own end, even past the last script action.
+        let script_end = if self.looping.is_some() {
+            0
+        } else {
+            self.end_ms()
+        };
+        let has_motion = !self.points.is_empty();
+        let cloud_points = self.cloud_points();
         let mpv = self.mpv.as_mut().context("Open a video and script first")?;
         let state = mpv.state()?;
         let end = if script_end == 0 {
@@ -517,7 +722,7 @@ impl Player {
             self.playing = true;
             return Ok(());
         }
-        if let Some(hsp) = self.hsp.as_mut() {
+        if let Some(hsp) = self.hsp.as_mut().filter(|_| has_motion) {
             shared.check_device_session(epoch, self.armed_until, Instant::now())?;
             ensure!(hsp.connected()?, "Handy disconnected; enable again");
             self.last_device_check = Instant::now();
@@ -525,17 +730,7 @@ impl Player {
             hsp.stop()?;
             hsp.ensure_hsp_mode()?;
             shared.check_device_session(epoch, self.armed_until, Instant::now())?;
-            let points = if self.sync_offset_ms == 0 {
-                self.points.clone()
-            } else {
-                let (points, limited) = limit_quantized_rate(
-                    offset_points(&self.points, self.sync_offset_ms),
-                    self.max_speed,
-                );
-                self.limits_applied |= limited;
-                Arc::new(points)
-            };
-            let mut stream = HspStream::begin(hsp, points, position as i64)?;
+            let mut stream = HspStream::begin(hsp, cloud_points, position as i64)?;
             while !stream.loaded_until(position + AHEAD_MS) {
                 shared.check_device_session(epoch, self.armed_until, Instant::now())?;
                 stream.load_until(hsp, position + AHEAD_MS)?;
@@ -722,6 +917,15 @@ impl Player {
             self.mpv.is_some() && self.points.len() >= 2,
             "Open a video and script first"
         );
+        if let Some(search) = self.ble_search.take() {
+            // A second connection attempt would fight the one already running.
+            self.ble = search
+                .recv_timeout(Duration::from_secs(6))
+                .ok()
+                .flatten()
+                .or_else(|| self.ble.take());
+            self.last_ble_search = Instant::now();
+        }
         if !self.ble.as_ref().is_some_and(|b| b.connected()) && std::env::var_os("PULSAR_NO_BLUETOOTH").is_none() {
             self.ble = crate::desktop_ble::BleLink::connect(Duration::from_secs(4)).ok();
         }
@@ -886,11 +1090,19 @@ impl Player {
                 self.max_pct = max_pct;
                 self.points();
                 if self.playing {
-                    // Restart the device stream from the current position with the new limits.
-                    self.stop(false)?;
-                    self.play(shared, epoch)?;
+                    let position = self.mpv.as_mut().context("Open a video first")?.state()?.position_ms;
+                    self.refresh_motion(position, shared, epoch)?;
                 }
             }
+            Action::SetLoop { range } => {
+                ensure!(
+                    range.is_none() || self.mpv.is_some(),
+                    "Open a video first"
+                );
+                self.looping = range;
+                self.loop_due = false;
+            }
+            Action::SetClimax { preset } => self.set_climax(preset, shared, epoch)?,
             Action::SetHandyConnection { connection_key } => {
                 self.connection_key = Some(connection_key.expose().to_string());
             }
@@ -900,7 +1112,12 @@ impl Player {
                 min_pct,
                 max_pct,
             } => {
+                let climax = self.climax.take();
                 self.stop(true)?;
+                if climax.is_some() {
+                    self.climax = climax.filter(|_| enabled);
+                    self.points();
+                }
                 if enabled {
                     self.arm(shared, epoch, max_speed, min_pct, max_pct)?;
                 }
@@ -1053,6 +1270,15 @@ impl Player {
             return Ok((0, 0, false));
         };
         let state = mpv.state()?;
+        self.upgrade_to_bluetooth(state.position_ms);
+        if self.playing
+            && self.looping.is_some_and(|range| {
+                state.eof || range.end_ms.is_some_and(|end| state.position_ms >= end)
+            })
+        {
+            self.loop_due = true;
+            return Ok((state.position_ms, state.duration_ms, true));
+        }
         if self.playing && (state.eof || state.paused) {
             self.stop(false)?;
             return Ok((state.position_ms, state.duration_ms, false));
@@ -1069,7 +1295,7 @@ impl Player {
                 stream.load_until(hsp, state.position_ms + AHEAD_MS)?;
             }
             let script_end = self.end_ms();
-            if script_end != 0 && state.position_ms >= script_end {
+            if self.looping.is_none() && script_end != 0 && state.position_ms >= script_end {
                 self.stop(false)?;
             }
         }
@@ -1166,7 +1392,16 @@ fn run(shared: Arc<Shared>, directory: PathBuf) {
         if last_tick.elapsed() >= Duration::from_millis(50) {
             let was_playing = player.playing;
             let reviewing_media = player.active_media_consent.is_some();
-            let result = player.tick();
+            let mut result = player.tick();
+            if std::mem::take(&mut player.loop_due) {
+                if let (Err(_), Ok((_, _, playing))) =
+                    (player.loop_back(&shared, epoch), result.as_mut())
+                {
+                    let disarm = !player.device_on();
+                    let _ = player.stop(disarm);
+                    *playing = false;
+                }
+            }
             if let Ok(mut status) = shared.status.lock() {
                 match result {
                     Ok((position, duration, playing)) => {
@@ -1206,6 +1441,9 @@ fn run(shared: Arc<Shared>, directory: PathBuf) {
                 .as_ref()
                 .map(|grant| grant.id.clone());
             status.connected = player.device_on();
+            status.loop_range = player.looping;
+            status.climax = player.climax.is_some();
+            status.bluetooth = player.ble_on && player.device_on();
             status.expires_in_ms = player.armed_until.map_or(0, |t| {
                 t.saturating_duration_since(Instant::now()).as_millis() as u64
             });
@@ -1817,5 +2055,37 @@ mod tests {
         assert_eq!(queue.len(), 2);
         assert!(matches!(queue[0], (1, Action::Stop)));
         assert!(matches!(queue[1], (1, Action::Play { .. })));
+    }
+}
+
+#[cfg(test)]
+mod climax_tests {
+    use super::*;
+
+    #[test]
+    fn climax_motion_fills_the_video_within_the_speed_cap() {
+        for motion in [ClimaxMotion::Full, ClimaxMotion::Short, ClimaxMotion::Build] {
+            for strokes_per_min in [30, 120, 240] {
+                for max_speed in [50, 400] {
+                    let actions = climax_actions(
+                        &Climax {
+                            preset: ClimaxPreset { strokes_per_min, motion },
+                            anchor_ms: 10_000,
+                            duration_ms: 90_000,
+                        },
+                        max_speed,
+                    );
+                    assert!(actions.last().unwrap().0 >= 90_000);
+                    for pair in actions.windows(2) {
+                        let gap = pair[1].0 - pair[0].0;
+                        assert!(gap * i64::from(strokes_per_min) >= 29_000);
+                        let travel = i64::from((pair[1].1 - pair[0].1).abs());
+                        assert!(travel >= 45 && travel * 1000 <= i64::from(max_speed) * gap);
+                    }
+                    let (_, limited) = build_points(&actions, max_speed, 0.0, 100.0);
+                    assert!(!limited, "cap must slow the stroke, not shorten it");
+                }
+            }
+        }
     }
 }

@@ -2,7 +2,7 @@
 use crate::{motion::ResponseBody, EngineApi, SessionClient};
 use eframe::egui;
 use pulsar_protocol::{
-    Command, DesktopPlaybackAction, DesktopPlaybackStatus, ProjectId, DESKTOP_SYNC_OFFSET_LIMIT_MS,
+    ClimaxMotion, ClimaxPreset, Command, DesktopPlaybackAction, LoopRange, DesktopPlaybackStatus, ProjectId, DESKTOP_SYNC_OFFSET_LIMIT_MS,
 };
 use std::{
     path::{Path, PathBuf},
@@ -65,10 +65,20 @@ pub(crate) struct PlayerPanel {
     /// A file chooser that is open: (is_script, result).
     picking: Option<mpsc::Receiver<(bool, Option<PathBuf>)>>,
     logged_error: Option<String>,
+    /// Marked loop section in the current video.
+    loop_start: Option<u64>,
+    loop_end: Option<u64>,
+    climax: ClimaxPreset,
+    climax_file: PathBuf,
 }
 
 impl PlayerPanel {
     pub(crate) fn new(endpoint: PathBuf, bootstrap: PathBuf) -> Self {
+        let climax_file = endpoint.with_file_name("climax.json");
+        let climax = std::fs::read(&climax_file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ClimaxPreset>(&bytes).ok())
+            .unwrap_or_default();
         let (normal, normal_rx) = mpsc::sync_channel(2);
         let (urgent, urgent_rx) = mpsc::sync_channel(4);
         let (stop, stop_rx) = mpsc::sync_channel(1);
@@ -114,6 +124,10 @@ impl PlayerPanel {
             scrub: None,
             picking: None,
             logged_error: None,
+            loop_start: None,
+            loop_end: None,
+            climax,
+            climax_file,
             seek_ms: 0,
             seek_edited: false,
             status: DesktopPlaybackStatus::default(),
@@ -324,6 +338,13 @@ impl PlayerPanel {
     /// Open a video (with its script, if any) and start playing at once.
     pub(crate) fn play_files(&mut self, video: &Path, script: Option<&Path>) {
         self.error = None;
+        // A whole-video loop carries over to the next video; a section does not.
+        let keep_loop = self
+            .status
+            .loop_range
+            .is_some_and(|range| range.start_ms == 0 && range.end_ms.is_none());
+        self.loop_start = None;
+        self.loop_end = None;
         self.video = video.display().to_string();
         match script {
             Some(script) => {
@@ -344,6 +365,12 @@ impl PlayerPanel {
                 });
             }
         }
+        if keep_loop {
+            self.send_loop(Some(LoopRange {
+                start_ms: 0,
+                end_ms: None,
+            }));
+        }
         self.enqueue(DesktopPlaybackAction::Play {
             sync_offset_ms: self.sync_offset_ms,
         });
@@ -359,6 +386,8 @@ impl PlayerPanel {
             self.error = Some("Choose absolute local video and funscript paths.".into());
             return;
         }
+        self.loop_start = None;
+        self.loop_end = None;
         self.enqueue(DesktopPlaybackAction::Open { video, script });
         if self.auto_enable && self.has_connection_key() {
             self.enqueue(self.arm_action());
@@ -474,6 +503,161 @@ impl PlayerPanel {
         }
     }
 
+    fn send_loop(&mut self, range: Option<LoopRange>) {
+        self.queued
+            .retain(|action| !matches!(action, DesktopPlaybackAction::SetLoop { .. }));
+        self.enqueue(DesktopPlaybackAction::SetLoop { range });
+    }
+
+    /// The marked section, or the whole video.
+    fn marked_loop(&self) -> LoopRange {
+        LoopRange {
+            start_ms: self.loop_start.unwrap_or(0),
+            end_ms: self.loop_end,
+        }
+    }
+
+    fn toggle_loop(&mut self) {
+        let range = self
+            .status
+            .loop_range
+            .is_none()
+            .then(|| self.marked_loop());
+        self.send_loop(range);
+    }
+
+    fn mark_loop_start(&mut self) {
+        let now = self.video_view.position_ms();
+        self.loop_start = Some(now);
+        if self.loop_end.is_some_and(|end| end < now + 1_000) {
+            self.loop_end = None;
+        }
+        if self.status.loop_range.is_some() {
+            self.send_loop(Some(self.marked_loop()));
+        }
+    }
+
+    /// Marking the end starts looping the section.
+    fn mark_loop_end(&mut self) {
+        let now = self.video_view.position_ms();
+        if now < self.loop_start.unwrap_or(0) + 1_000 {
+            self.error = Some("The loop end must be at least 1 second after its start.".into());
+            return;
+        }
+        self.loop_end = Some(now);
+        self.send_loop(Some(self.marked_loop()));
+    }
+
+    fn clear_loop_section(&mut self) {
+        self.loop_start = None;
+        self.loop_end = None;
+        self.send_loop(None);
+    }
+
+    fn send_climax(&mut self, on: bool) {
+        self.queued
+            .retain(|action| !matches!(action, DesktopPlaybackAction::SetClimax { .. }));
+        self.enqueue(DesktopPlaybackAction::SetClimax {
+            preset: on.then_some(self.climax),
+        });
+    }
+
+    fn toggle_climax(&mut self) {
+        let on = !self.status.climax;
+        self.send_climax(on);
+        if !on {
+            return;
+        }
+        let enable = !self.status.armed;
+        if enable {
+            self.enqueue(self.arm_action());
+        }
+        if enable || !self.status.playing {
+            self.enqueue(DesktopPlaybackAction::Play {
+                sync_offset_ms: self.sync_offset_ms,
+            });
+        }
+    }
+
+    fn loop_and_climax(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        let looping = self.status.loop_range.is_some();
+        if ui
+            .selectable_label(looping, egui::RichText::new("🔁 Loop").strong())
+            .on_hover_text("Repeat the video, or the marked section (L)")
+            .clicked()
+        {
+            self.toggle_loop();
+        }
+        if ui
+            .button("[ Start")
+            .on_hover_text("Start the loop section here ([)")
+            .clicked()
+        {
+            self.mark_loop_start();
+        }
+        if ui
+            .button("End ]")
+            .on_hover_text("End the section here and loop it (])")
+            .clicked()
+        {
+            self.mark_loop_end();
+        }
+        if self.loop_start.is_some() || self.loop_end.is_some() {
+            let end = self.loop_end.map_or("end".to_string(), clock_text);
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}–{end}",
+                    clock_text(self.loop_start.unwrap_or(0))
+                ))
+                .monospace(),
+            );
+            if ui.button("✖").on_hover_text("Clear the section").clicked() {
+                self.clear_loop_section();
+            }
+        }
+        ui.separator();
+        if ui
+            .selectable_label(self.status.climax, egui::RichText::new("🔥 Climax").strong())
+            .on_hover_text("Switch the Handy to your climax motion; click again for the script (C)")
+            .clicked()
+        {
+            self.toggle_climax();
+        }
+        let before = self.climax;
+        ui.menu_button("⚙", |ui| {
+            ui.set_min_width(240.0);
+            ui.strong("Climax preset");
+            for (motion, name) in [
+                (ClimaxMotion::Full, "Full strokes"),
+                (ClimaxMotion::Short, "Short strokes at the top"),
+                (ClimaxMotion::Build, "Build up over 30 seconds"),
+            ] {
+                ui.radio_value(&mut self.climax.motion, motion, name);
+            }
+            ui.add(
+                egui::Slider::new(&mut self.climax.strokes_per_min, 30..=240)
+                    .text("strokes/min"),
+            );
+            let span = match self.climax.motion {
+                ClimaxMotion::Short => 45,
+                _ => 100,
+            };
+            let reachable = u32::from(self.max_speed) * 30 / span;
+            if u32::from(self.climax.strokes_per_min) > reachable {
+                ui.small(format!("The speed cap holds this motion to about {reachable}."));
+            }
+        });
+        if self.climax != before {
+            if let Ok(json) = serde_json::to_vec(&self.climax) {
+                let _ = std::fs::write(&self.climax_file, json);
+            }
+            if self.status.climax {
+                self.send_climax(true);
+            }
+        }
+    }
+
     fn seek_to(&mut self, position_ms: u64) {
         let position_ms = position_ms.min(self.status.duration_ms.saturating_sub(500));
         self.video_view.jump(position_ms);
@@ -519,6 +703,17 @@ impl PlayerPanel {
         let painter = ui.painter();
         let accent = egui::Color32::from_rgb(230, 60, 60);
         painter.rect_filled(bar, 3.0, egui::Color32::from_gray(70));
+        if (self.loop_start.is_some() || self.loop_end.is_some()) && duration > 0 {
+            let x = |ms: u64| bar.left() + bar.width() * (ms.min(duration) as f32 / duration as f32);
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(x(self.loop_start.unwrap_or(0)), rect.top()),
+                    egui::pos2(x(self.loop_end.unwrap_or(duration)), rect.bottom()),
+                ),
+                2.0,
+                egui::Color32::from_rgba_unmultiplied(255, 200, 60, 70),
+            );
+        }
         painter.rect_filled(
             egui::Rect::from_min_max(bar.min, egui::pos2(bar.left() + bar.width() * shown, bar.bottom())),
             3.0,
@@ -551,6 +746,15 @@ impl PlayerPanel {
                     .monospace()
                     .weak(),
             );
+            ui.add_enabled_ui(self.status.loaded, |ui| self.loop_and_climax(ui));
+            if self.status.connected && self.status.bluetooth {
+                ui.label(egui::RichText::new("Handy: Bluetooth").color(egui::Color32::LIGHT_GREEN));
+            } else if self.status.connected {
+                ui.label(egui::RichText::new("Handy: internet (slow)").color(egui::Color32::YELLOW))
+                    .on_hover_text(
+                        "Pulsar keeps looking for the Handy over Bluetooth and switches when it finds it.",
+                    );
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = if self.video_view.fullscreen { "Exit fullscreen" } else { "⛶ Fullscreen" };
                 if ui.button(label).on_hover_text("F").clicked() {
@@ -594,6 +798,27 @@ impl PlayerPanel {
             let step: i16 = if up { 10 } else { -10 };
             self.stroke_pct = (i16::from(self.stroke_pct) + step).clamp(10, 100) as u8;
             self.stroke_dirty = true;
+        }
+        let (l, open, close, c) = context.input(|i| {
+            let plain = !i.modifiers.command && !i.modifiers.alt;
+            (
+                plain && i.key_pressed(egui::Key::L),
+                plain && i.key_pressed(egui::Key::OpenBracket),
+                plain && i.key_pressed(egui::Key::CloseBracket),
+                plain && i.key_pressed(egui::Key::C),
+            )
+        });
+        if l {
+            self.toggle_loop();
+        }
+        if open {
+            self.mark_loop_start();
+        }
+        if close {
+            self.mark_loop_end();
+        }
+        if c {
+            self.toggle_climax();
         }
         if f {
             self.set_fullscreen(context, !self.video_view.fullscreen);
@@ -710,6 +935,8 @@ impl PlayerPanel {
             {
                 let video = PathBuf::from(self.video.trim());
                 if video.is_absolute() {
+                    self.loop_start = None;
+                    self.loop_end = None;
                     self.send(DesktopPlaybackAction::OpenMedia { video }, Lane::Normal);
                 } else {
                     self.error = Some("Choose an absolute local video path.".into());
@@ -1062,6 +1289,10 @@ mod tests {
             scrub: None,
             picking: None,
             logged_error: None,
+            loop_start: None,
+            loop_end: None,
+            climax: ClimaxPreset::default(),
+            climax_file: PathBuf::new(),
         };
 
         panel.send(DesktopPlaybackAction::Pause, Lane::Urgent);
