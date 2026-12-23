@@ -24,21 +24,30 @@ fn visual_defaults(options: &LibraryGenerationOptions) -> bool {
 pub(crate) fn configure(
     options: &LibraryGenerationOptions,
 ) -> Result<(GenerationSettings, Option<PathBuf>)> {
+    let fallback = (options.model.is_none()
+        && options.model_pack.is_none()
+        && options.inference_profile.is_none()
+        && options.model_class_count.is_none()
+        && options.audio_bundle_recipe.is_none())
+    .then(crate::inference::default_detector)
+    .flatten();
+    let model = options.model.clone().or(fallback.clone());
+    let model_class_count = options.model_class_count.or(fallback.map(|_| 10));
     anyhow::ensure!(
-        options.model.is_some()
-            || (options.model_class_count.is_none()
+        model.is_some()
+            || (model_class_count.is_none()
                 && options.inference_profile.is_none()
                 && (options.conf.is_none() || options.model_pack.is_some())),
         "Model declarations require --model; threshold requires --model or --model-pack"
     );
     anyhow::ensure!(
-        options.model_class_count.is_none() || options.inference_profile.is_none(),
+        model_class_count.is_none() || options.inference_profile.is_none(),
         "Choose class count or a declared inference profile"
     );
     anyhow::ensure!(
         options.model_pack.is_none()
-            || (options.model.is_none()
-                && options.model_class_count.is_none()
+            || (model.is_none()
+                && model_class_count.is_none()
                 && options.inference_profile.is_none()),
         "Selected packs cannot be combined with raw model declarations"
     );
@@ -58,8 +67,8 @@ pub(crate) fn configure(
         .transpose()?;
     let input = if let Some(profile) = &profile {
         Some(profile.preprocessing.input.clone())
-    } else if options.model.is_some() {
-        Some(ModelInputContract {width:options.width.unwrap_or(640),height:options.height.unwrap_or(640),channels:3,layout:TensorLayout::Nchw,class_count:options.model_class_count.context("Custom folder models require --model-class-count or --inference-profile; tensor layout is never guessed")?,decoder:DetectorDecoder::YoloChannelMajor})
+    } else if model.is_some() {
+        Some(ModelInputContract {width:options.width.unwrap_or(640),height:options.height.unwrap_or(640),channels:3,layout:TensorLayout::Nchw,class_count:model_class_count.context("Custom folder models require --model-class-count or --inference-profile; tensor layout is never guessed")?,decoder:DetectorDecoder::YoloChannelMajor})
     } else {
         None
     };
@@ -91,11 +100,11 @@ pub(crate) fn configure(
     if options.model_pack.is_some() {
         settings.validate()?;
     } else {
-        settings.validate_execution_preset(&options.preset, options.model.is_some())?;
+        settings.validate_execution_preset(&options.preset, model.is_some())?;
     }
     Ok((
         settings,
-        options.model.as_deref().map(absolute_path).transpose()?,
+        model.as_deref().map(absolute_path).transpose()?,
     ))
 }
 

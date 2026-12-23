@@ -1033,6 +1033,18 @@ fn generate(
         review_spans = saved.reviews;
         last_time = saved.last_time;
     }
+    // FunGen anatomy classes: follow the contact area over the whole video, then set positions.
+    let mut contact = (detector.is_some()
+        && reused_samples == 0
+        && settings
+            .model_input
+            .as_ref()
+            .is_some_and(|c| c.class_count == 10))
+    .then(pulsar_core::contact_motion::ContactMotion::new);
+    let mut contact_slots: Vec<(usize, usize)> = Vec::new();
+    // Boxes move slowly next to strokes: detect about 15 times a second, measure motion every frame.
+    let mut contact_boxes: Vec<pulsar_core::contact_motion::ContactBox> = Vec::new();
+    let mut contact_detected_at: Option<f64> = None;
     let cadence = selected_count.div_ceil(126).max(16);
     let mut last_checkpoint_cursor = resume_cursor;
     for frame_index in (0..index.pts.len()).step_by(settings.source_sample_stride as usize) {
@@ -1160,6 +1172,30 @@ fn generate(
                 evidence = EvidenceKind::Synthesized;
                 reasons.push("temporal_neutral_start_anchor".into());
             }
+        } else if let (Some(detector), Some(contact)) = (detector.as_mut(), contact.as_mut()) {
+            let seconds = time.as_nanos() as f64 / 1e9;
+            if is_cut || contact_detected_at.is_none_or(|at| (seconds - at).abs() >= 0.06) {
+                contact_boxes = detector
+                    .detect(&rgb, width, height)?
+                    .iter()
+                    .map(|d| pulsar_core::contact_motion::ContactBox {
+                        class: d.class_id,
+                        score: d.score,
+                        bbox: d.bbox,
+                    })
+                    .collect();
+                contact_detected_at = Some(seconds);
+            }
+            observed_boxes = contact_boxes.len();
+            contact.push(
+                seconds,
+                &gray,
+                width as usize,
+                height as usize,
+                &contact_boxes,
+                is_cut,
+            );
+            evidence = EvidenceKind::Inferred;
         } else if let Some(detector) = detector.as_mut() {
             let detections = detector.detect(&rgb, width, height)?;
             let frame = tracker.update(
@@ -1241,6 +1277,7 @@ fn generate(
         for reason in reasons {
             record_review(&mut review_spans, reason, time, end, evidence)?;
         }
+        let actions_before = actions.len();
         if placed_plan.is_some() {
             if evidence == EvidenceKind::Unavailable {
                 gaps.push(TimeRange::new(time, end)?);
@@ -1256,6 +1293,11 @@ fn generate(
                 }
             }
             actions.push(MotionAction::new(time, output_position, evidence)?);
+        }
+        if let Some(contact) = &contact {
+            if actions.len() > actions_before && !contact.is_empty() {
+                contact_slots.push((actions.len() - 1, contact.len() - 1));
+            }
         }
         samples.push(SampleLineage {
             motion_separation,
@@ -1330,6 +1372,17 @@ fn generate(
     }
     if decoder.next()?.is_some() {
         bail!("decoder produced frames absent from its source index");
+    }
+    if let Some(contact) = contact.as_ref().filter(|c| c.has_evidence()) {
+        let positions = contact.positions();
+        for &(slot, frame) in &contact_slots {
+            let old = &actions[slot];
+            actions[slot] = MotionAction::new(
+                old.time(),
+                NormalizedPosition::new(positions[frame])?,
+                old.evidence(),
+            )?;
+        }
     }
     if let Some(start) = gap_start {
         gaps.push(TimeRange::new(start, last_time.checked_add(1)?)?);

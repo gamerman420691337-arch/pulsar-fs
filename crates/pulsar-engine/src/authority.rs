@@ -4147,7 +4147,9 @@ impl Engine {
                 memory_bytes: WORKER_MEMORY,
                 output_bytes: OUTPUT_LIMIT,
                 wall_time_ms: self.config.worker_timeout.as_millis().min(u64::MAX as u128) as u64,
-                cpu_threads: 2,
+                // Detection is the slow part of generation; use half the machine, up to 12.
+                cpu_threads: std::thread::available_parallelism()
+                    .map_or(2, |n| (n.get() / 2).clamp(2, 12) as u16),
             },
             declared,
             origin.retained_budget(),

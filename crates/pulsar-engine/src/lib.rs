@@ -201,7 +201,8 @@ impl EngineConfig {
             max_ram_bytes: 4 * 1024 * 1024 * 1024,
             max_snapshot_bytes: 32 * 1024 * 1024 * 1024,
             max_jobs: 2,
-            max_cpu_threads: 4,
+            max_cpu_threads: std::thread::available_parallelism()
+                .map_or(4, |n| n.get().clamp(4, 64) as u16),
             worker_timeout: Duration::from_secs(60 * 60),
             native_image_preparation_timeout: Duration::from_secs(300),
             cuda_owner_policy: None,

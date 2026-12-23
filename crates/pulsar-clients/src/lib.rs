@@ -1013,6 +1013,12 @@ pub fn run_cli(args: Vec<OsString>, endpoint: &Path, bootstrap: &Path) -> Result
             if !matches!(profile.as_str(), "default" | "fast" | "maximum" | "quality") {
                 return unsupported("requested generation profile; choose default, fast, maximum or quality");
             }
+            let (model, model_class_count) = match inference::default_detector() {
+                Some(path) if model.is_none() && model_pack.is_none() && inference_profile.is_none()
+                    && model_class_count.is_none() && raw_frame_pair.is_none() && annotated_view.is_none()
+                    && mixed_audio.is_none() => (Some(path), Some(10)),
+                _ => (model, model_class_count),
+            };
             if conf.is_some() {
                 anyhow::ensure!(model.is_some() || model_pack.is_some(), "--conf requires an explicit detector model or selected pack");
             }

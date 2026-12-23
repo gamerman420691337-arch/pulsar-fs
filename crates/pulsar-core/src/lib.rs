@@ -50,6 +50,7 @@ mod audio_oscillation;
 pub use audio_oscillation::*;
 mod audio_analysis;
 pub mod perception;
+pub mod contact_motion;
 pub use audio_analysis::*;
 mod synthesis;
 pub use synthesis::*;
