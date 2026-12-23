@@ -192,6 +192,8 @@ def main():
                 sys.exit(f"engine did not start; see {work / 'engine.log'}")
             for ref in json.loads(Path(args.references).read_text())["videos"]:
                 script = load(ref["script"])
+                # A reference made for a slightly different cut of the video: move it onto this one.
+                script = (script[0] + ref.get("offset_s", 0.0), script[1])
                 for start in clips(script, args.clips, args.seconds):
                     key = hashlib.sha256(f"{ref['video']}|{start}|{args.seconds}".encode()).hexdigest()[:12]
                     clip, out = work / "clips" / f"{key}.mp4", out_dir / f"{key}.funscript"
