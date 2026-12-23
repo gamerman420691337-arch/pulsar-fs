@@ -1547,8 +1547,8 @@ impl eframe::App for PulsarDesktop {
         });
         egui::TopBottomPanel::bottom("pulsar-status").show(context, |ui| {
             if let Some(warning) = &self.startup_warning {
-                ui.colored_label(Color32::YELLOW, format!("Engine startup failed: {warning}"));
-                ui.label("Inspect the engine before retrying. Reconnect checks the existing engine; it does not start another process.");
+                ui.colored_label(Color32::YELLOW, warning);
+                ui.label("Close Pulsar and open it again to retry. Reconnect only checks for an engine that is already running.");
             }
             ui.horizontal(|ui| {
                 let (connected, armed, playing) = self.desktop_player.device_state();

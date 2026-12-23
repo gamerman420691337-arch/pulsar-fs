@@ -539,6 +539,69 @@ const ENGINE_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const ENDPOINT_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 
 fn ensure_engine(config: &EngineConfig) -> Result<()> {
+    let path = config.state_dir.join("engine.log");
+    let log = open_engine_log(config, &path);
+    let stderr = log.as_ref().and_then(|file| file.try_clone().ok());
+    start_engine(config, stderr).map_err(|error| {
+        let mut message = format!("Pulsar's engine did not start: {error:#}.");
+        if let Some(line) = log.as_ref().and_then(last_log_line) {
+            message.push_str(&format!(" It said: \"{}\".", line.trim_start_matches("pulsar: ")));
+        }
+        if log.is_some() {
+            message.push_str(&format!(" Details: {}", path.display()));
+        }
+        anyhow::anyhow!(message)
+    })
+}
+
+/// The engine's log, inside the checked private state folder: owner-only, never through a
+/// symlink, and only ever a regular file the user owns. None if any check fails.
+#[cfg(unix)]
+fn open_engine_log(config: &EngineConfig, path: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    pulsar_engine::artifacts::private_directory(&config.state_dir).ok()?;
+    let owner = std::fs::symlink_metadata(&config.state_dir).ok()?.uid();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.uid() != owner || meta.mode() & 0o077 != 0 {
+        return None;
+    }
+    file.set_len(0).ok()?;
+    Some(file)
+}
+
+#[cfg(not(unix))]
+fn open_engine_log(_: &EngineConfig, _: &std::path::Path) -> Option<std::fs::File> {
+    None
+}
+
+/// The last non-empty line of the engine log, read through the checked handle (last 16 KiB).
+#[cfg(unix)]
+fn last_log_line(file: &std::fs::File) -> Option<String> {
+    use std::os::unix::fs::FileExt;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(16 * 1024);
+    let mut buffer = vec![0; (len - start) as usize];
+    let read = file.read_at(&mut buffer, start).ok()?;
+    let text = String::from_utf8_lossy(&buffer[..read]);
+    let line = text.lines().rev().find(|l| !l.trim().is_empty())?;
+    Some(line.trim().chars().take(300).collect())
+}
+
+#[cfg(not(unix))]
+fn last_log_line(_: &std::fs::File) -> Option<String> {
+    None
+}
+
+fn start_engine(config: &EngineConfig, log: Option<std::fs::File>) -> Result<()> {
     // Every readiness probe, contender-exit check and retry shares this budget.
     let deadline = Instant::now()
         .checked_add(ENGINE_STARTUP_TIMEOUT)
@@ -549,12 +612,14 @@ fn ensure_engine(config: &EngineConfig) -> Result<()> {
         return Ok(());
     }
     let executable = std::env::current_exe().context("locate Pulsar executable")?;
+    // The engine's own messages go to a log, so a failed start can say why.
+    let stderr = log.map_or_else(Stdio::null, Stdio::from);
     let mut child = Command::new(executable)
         .arg("engine")
         .env("PULSAR_STATE_DIR", &config.state_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .spawn()
         .context("start per-user Pulsar engine")?;
     loop {
@@ -573,7 +638,7 @@ fn ensure_engine(config: &EngineConfig) -> Result<()> {
             if !pulsar_engine::instance_lock_is_held(config)
                 .context("inspect existing engine ownership without modifying it")?
             {
-                bail!("engine startup exited with {status}; run 'pulsar engine' to see its diagnostic");
+                bail!("it stopped while starting ({status})");
             }
         }
         std::thread::sleep(Duration::from_millis(40).min(startup_remaining(deadline)?));
@@ -585,7 +650,7 @@ fn startup_remaining(deadline: Instant) -> Result<Duration> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|remaining| !remaining.is_zero())
-        .context("engine startup deadline exceeded; inspect the engine before retrying")
+        .context("it did not answer within 10 seconds (another Pulsar may be stuck, or the disk holding its data may be slow)")
 }
 
 #[cfg(unix)]
