@@ -1373,15 +1373,20 @@ fn generate(
     if decoder.next()?.is_some() {
         bail!("decoder produced frames absent from its source index");
     }
-    if let Some(contact) = contact.as_ref().filter(|c| c.has_evidence()) {
-        let positions = contact.positions();
+    if let Some(contact) = contact.as_ref() {
+        // No penis on screen: no motion. The device holds still and the stretch is flagged.
+        let (positions, moving) = contact.motion();
         for &(slot, frame) in &contact_slots {
             let old = &actions[slot];
-            actions[slot] = MotionAction::new(
-                old.time(),
-                NormalizedPosition::new(positions[frame])?,
-                old.evidence(),
-            )?;
+            let (time, evidence) = (old.time(), old.evidence());
+            let evidence = if moving[frame] {
+                evidence
+            } else {
+                let end = actions.get(slot + 1).map_or(time.checked_add(1)?, |next| next.time());
+                record_review(&mut review_spans, "no_penis_on_screen".to_owned(), time, end, EvidenceKind::Synthesized)?;
+                EvidenceKind::Synthesized
+            };
+            actions[slot] = MotionAction::new(time, NormalizedPosition::new(positions[frame])?, evidence)?;
         }
     }
     if let Some(start) = gap_start {

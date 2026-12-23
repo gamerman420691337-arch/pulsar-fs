@@ -108,9 +108,15 @@ impl ContactMotion {
 
     /// One position (0-1, 1 = top) per pushed frame.
     pub fn positions(&self) -> Vec<f64> {
+        self.motion().0
+    }
+
+    /// Positions, and per frame whether there is motion. Stretches without a penis on screen
+    /// get none: they hold still at the middle.
+    pub fn motion(&self) -> (Vec<f64>, Vec<bool>) {
         let n = self.frames.len();
         if n < 4 {
-            return vec![0.5; n];
+            return (vec![0.5; n], vec![false; n]);
         }
         let span = self.frames[n - 1].time_s - self.frames[0].time_s;
         let fps = if span > 0.0 { (n - 1) as f64 / span } else { 30.0 };
@@ -167,14 +173,6 @@ impl ContactMotion {
                     }
                 }
             }
-            if pick.is_none() {
-                pick = cands
-                    .iter()
-                    .map(|c| (c, score(c)))
-                    .filter(|(_, q)| *q > 0.05)
-                    .max_by(|a, b| a.1.total_cmp(&b.1))
-                    .map(|(c, _)| c);
-            }
             if let Some(c) = pick {
                 let part = &c.y[s..e];
                 let rms = (part.iter().map(|v| v * v).sum::<f64>() / part.len() as f64).sqrt() + 1e-9;
@@ -207,7 +205,8 @@ impl ContactMotion {
             })
             .collect();
         let times: Vec<f64> = self.frames.iter().map(|f| f.time_s).collect();
-        smooth_reversals(&times, &pos, MIN_STROKE)
+        let moving = weight.iter().map(|w| *w > 0.25).collect();
+        (smooth_reversals(&times, &pos, MIN_STROKE), moving)
     }
 }
 
