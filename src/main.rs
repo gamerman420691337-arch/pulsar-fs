@@ -539,6 +539,21 @@ const ENGINE_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const ENDPOINT_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 
 fn ensure_engine(config: &EngineConfig) -> Result<()> {
+    let log = config.state_dir.join("engine.log");
+    start_engine(config, &log).map_err(|error| {
+        let last = std::fs::read_to_string(&log)
+            .ok()
+            .and_then(|text| text.lines().rev().find(|l| !l.trim().is_empty()).map(str::to_owned));
+        let mut message = format!("Pulsar's engine did not start: {error:#}.");
+        if let Some(line) = last {
+            message.push_str(&format!(" It said: \"{}\".", line.chars().take(300).collect::<String>().trim_start_matches("pulsar: ")));
+        }
+        message.push_str(&format!(" Details: {}", log.display()));
+        anyhow::anyhow!(message)
+    })
+}
+
+fn start_engine(config: &EngineConfig, log: &std::path::Path) -> Result<()> {
     // Every readiness probe, contender-exit check and retry shares this budget.
     let deadline = Instant::now()
         .checked_add(ENGINE_STARTUP_TIMEOUT)
@@ -549,12 +564,16 @@ fn ensure_engine(config: &EngineConfig) -> Result<()> {
         return Ok(());
     }
     let executable = std::env::current_exe().context("locate Pulsar executable")?;
+    // The engine's own messages go to a log, so a failed start can say why.
+    let stderr = std::fs::create_dir_all(&config.state_dir)
+        .and_then(|()| std::fs::File::create(log))
+        .map_or_else(|_| Stdio::null(), Stdio::from);
     let mut child = Command::new(executable)
         .arg("engine")
         .env("PULSAR_STATE_DIR", &config.state_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .spawn()
         .context("start per-user Pulsar engine")?;
     loop {
@@ -573,7 +592,7 @@ fn ensure_engine(config: &EngineConfig) -> Result<()> {
             if !pulsar_engine::instance_lock_is_held(config)
                 .context("inspect existing engine ownership without modifying it")?
             {
-                bail!("engine startup exited with {status}; run 'pulsar engine' to see its diagnostic");
+                bail!("it stopped while starting ({status})");
             }
         }
         std::thread::sleep(Duration::from_millis(40).min(startup_remaining(deadline)?));
@@ -585,7 +604,7 @@ fn startup_remaining(deadline: Instant) -> Result<Duration> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|remaining| !remaining.is_zero())
-        .context("engine startup deadline exceeded; inspect the engine before retrying")
+        .context("it did not answer within 10 seconds (another Pulsar may be stuck, or the disk holding its data may be slow)")
 }
 
 #[cfg(unix)]
