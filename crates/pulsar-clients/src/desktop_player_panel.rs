@@ -70,6 +70,8 @@ pub(crate) struct PlayerPanel {
     loop_end: Option<u64>,
     climax: ClimaxPreset,
     climax_file: PathBuf,
+/// The loaded script, drawn as a heatmap, a stroke graph and a moving bar.
+    strokes: crate::stroke_view::StrokeView,
 }
 
 impl PlayerPanel {
@@ -128,7 +130,8 @@ impl PlayerPanel {
             loop_end: None,
             climax,
             climax_file,
-            seek_ms: 0,
+                        strokes: Default::default(),
+seek_ms: 0,
             seek_edited: false,
             status: DesktopPlaybackStatus::default(),
             error,
@@ -714,15 +717,23 @@ impl PlayerPanel {
                 egui::Color32::from_rgba_unmultiplied(255, 200, 60, 70),
             );
         }
+        let heat = !self.strokes.is_empty();
+        if heat {
+            // Speed heatmap: blue slow, green, yellow, red fast; the played part is lightened.
+            self.strokes.paint_heatmap(painter, bar, duration);
+        }
         painter.rect_filled(
             egui::Rect::from_min_max(bar.min, egui::pos2(bar.left() + bar.width() * shown, bar.bottom())),
             3.0,
-            accent,
+            if heat { egui::Color32::from_rgba_unmultiplied(255, 255, 255, 50) } else { accent },
         );
         painter.circle_filled(egui::pos2(bar.left() + bar.width() * shown, bar.center().y), 7.0, accent);
         if let (Some(hover), true) = (response.hover_pos(), duration > 0) {
             let at = (f64::from(fraction_at(hover.x)) * duration as f64) as u64;
             response.on_hover_text_at_pointer(clock_text(at));
+        }
+        if !self.strokes.is_empty() {
+            self.strokes.graph(ui, position as f64, 64.0);
         }
         // Buttons and time.
         ui.horizontal(|ui| {
@@ -827,9 +838,12 @@ impl PlayerPanel {
 
     /// Video with the speed bar beside it, then the transport controls.
     fn video_block(&mut self, ui: &mut egui::Ui, height: f32) {
-        let width = ui.available_width() - 64.0;
+        self.strokes.follow(&self.script);
+        let width = ui.available_width() - 96.0;
+        let now = self.video_view.position_ms() as f64;
         ui.horizontal(|ui| {
             self.video_view.ui(ui, egui::vec2(width, height));
+            self.strokes.position_bar(ui, now, height);
             self.speed_bar(ui, height);
         });
         self.transport(ui);
@@ -858,7 +872,7 @@ impl PlayerPanel {
 
     pub(crate) fn ui(&mut self, ui: &mut egui::Ui, consent: &Path, project: Option<&ProjectId>) {
         self.sync_video();
-        let width = ui.available_width() - 64.0;
+        let width = ui.available_width() - 96.0;
         let height = (width * 9.0 / 16.0).min(ui.available_height() * 0.62).max(160.0);
         self.video_block(ui, height);
         ui.small("Double-click the video for fullscreen. Drop files here, or open them from Library → Videos.");
@@ -1293,7 +1307,8 @@ mod tests {
             loop_end: None,
             climax: ClimaxPreset::default(),
             climax_file: PathBuf::new(),
-        };
+                strokes: Default::default(),
+};
 
         panel.send(DesktopPlaybackAction::Pause, Lane::Urgent);
         assert!(panel.error.is_some());
