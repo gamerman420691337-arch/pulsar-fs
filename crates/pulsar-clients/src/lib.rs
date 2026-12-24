@@ -35,6 +35,7 @@ mod browser_live_panel;
 mod browser_player_control;
 mod desktop;
 mod desktop_player_panel;
+mod goblin;
 mod stroke_view;
 mod editor;
 mod equivalence_panel;
@@ -150,6 +151,7 @@ pub fn command_needs_engine(args: &[OsString]) -> bool {
             cli.command,
             Some(
                 Commands::Completions { .. }
+                    | Commands::Draft { .. }
                     | Commands::Roleplay { .. }
                     | Commands::ReferenceSetCreate { .. }
                     | Commands::ReferenceSetInspect { .. }
@@ -999,6 +1001,12 @@ pub fn run_cli(args: Vec<OsString>, endpoint: &Path, bootstrap: &Path) -> Result
                 },
             }
 
+        }
+        Commands::Draft { video, output } => {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            goblin::generate(&video, &output, &cancel, &mut |line| eprintln!("{line}"))?;
+            println!("{}", output.display());
+            Ok(())
         }
         Commands::Generate { video, mixed_audio, audio_source, audio_alignment, target_seed, annotated_view, raw_frame_pair, stage_only, output, model, model_pack, model_class_count, inference_profile, fallback_selection, conf, fps, source_sample_stride, width, height, detrend_window,
             norm_window, batch_size, vr, video_view, pov, no_balance_global, no_keyframe_reduction,

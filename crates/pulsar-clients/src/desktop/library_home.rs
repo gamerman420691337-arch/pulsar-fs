@@ -51,6 +51,8 @@ enum Message {
     Linked(PathBuf, Option<PathBuf>),
     /// A generation run finished.
     Generated(PathBuf, Result<PathBuf, String>),
+    /// What the running generation is doing now.
+    GenerationStage(String),
     Thumb(PathBuf, Option<egui::ColorImage>),
 }
 
@@ -77,6 +79,7 @@ struct Saved {
 struct Generation {
     queue: std::collections::VecDeque<PathBuf>,
     current: Option<(PathBuf, Arc<std::sync::atomic::AtomicBool>)>,
+    stage: Option<String>,
     done: usize,
     failed: Vec<(PathBuf, String)>,
 }
@@ -164,10 +167,11 @@ impl LibraryHome {
         if let Some((video, _)) = &self.generation.current {
             let total = self.generation.done + self.generation.queue.len() + 1;
             return Some(format!(
-                "Generating script {} of {}: {}",
+                "Generating script {} of {}: {}{}",
                 self.generation.done + 1,
                 total,
-                video.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned())
+                video.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned()),
+                self.generation.stage.as_ref().map_or_else(String::new, |s| format!(" — {s}"))
             ));
         }
         (!self.loading.is_empty()).then(|| "Loading library".to_string())
@@ -206,9 +210,13 @@ impl LibraryHome {
         };
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.generation.current = Some((video.clone(), cancel.clone()));
+        self.generation.stage = None;
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let result = generate_script(&video, &cancel);
+            let stages = tx.clone();
+            let result = generate_script(&video, &cancel, &mut |line| {
+                let _ = stages.send(Message::GenerationStage(line));
+            });
             let _ = tx.send(Message::Generated(video, result));
         });
     }
@@ -313,8 +321,10 @@ impl LibraryHome {
                 }
                 Message::Linked(video, Some(script)) => self.set_link(video, Some(script)),
                 Message::Linked(_, None) => {}
+                Message::GenerationStage(line) => self.generation.stage = Some(line),
                 Message::Generated(video, result) => {
                     self.generation.current = None;
+                    self.generation.stage = None;
                     match result {
                         Ok(script) => {
                             self.generation.done += 1;
@@ -835,9 +845,14 @@ fn dedupe(items: Vec<Item>) -> Vec<Item> {
     kept
 }
 
-/// Run `pulsar generate` for one video. The script goes beside the video when that
-/// folder is writable, otherwise into Pulsar's own folder.
-fn generate_script(video: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<PathBuf, String> {
+/// Draft a script for one video: GoblinScript when it is installed (crate::goblin), else
+/// `pulsar generate`. The script goes beside the video when that folder is writable,
+/// otherwise into Pulsar's own folder.
+fn generate_script(
+    video: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    stage: &mut dyn FnMut(String),
+) -> Result<PathBuf, String> {
     let beside = video.with_extension("funscript");
     let writable = video.parent().is_some_and(|dir| {
         let probe = dir.join(".pulsar-write-check");
@@ -852,6 +867,11 @@ fn generate_script(video: &Path, cancel: &std::sync::atomic::AtomicBool) -> Resu
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         dir.join(video.with_extension("funscript").file_name().unwrap_or_default())
     };
+    if crate::goblin::binary().is_some() {
+        return crate::goblin::generate(video, &output, cancel, stage)
+            .map(|()| output)
+            .map_err(|e| truncate(&e.to_string(), 200));
+    }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut child = Command::new(exe)
         .arg("generate")
