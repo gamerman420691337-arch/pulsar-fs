@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashSet, VecDeque},
     fs::File,
-    io::{BufRead, BufReader, Read, Write},
+    io::{Read, Write},
     os::unix::{
         ffi::OsStrExt,
         fs::{FileTypeExt, MetadataExt},
@@ -232,20 +232,7 @@ fn start(state_dir: &Path, key: Key, cancel: &AtomicBool) -> Result<Running, Pro
                     ];
                     for pipe in pipes.into_iter().flatten() {
                         let log = owner.clone();
-                        std::thread::spawn(move || {
-                            for line in BufReader::new(pipe).split(b'\n').map_while(Result::ok) {
-                                let line = String::from_utf8_lossy(&line[..line.len().min(400)]).trim().to_owned();
-                                if line.is_empty() {
-                                    continue;
-                                }
-                                if let Ok(mut lines) = log.log.lock() {
-                                    if lines.len() >= 40 {
-                                        lines.pop_front();
-                                    }
-                                    lines.push_back(line);
-                                }
-                            }
-                        });
+                        std::thread::spawn(move || keep_tail(pipe, &log));
                     }
                     let _ = spawned.send(Ok(()));
                     child
@@ -301,6 +288,39 @@ fn start(state_dir: &Path, key: Key, cancel: &AtomicBool) -> Result<Running, Pro
         }
         std::thread::sleep(Duration::from_millis(500));
     }
+}
+
+/// Drain one output pipe, keeping its last 40 lines of at most 400 bytes each. The
+/// bound applies while reading, so output without line breaks cannot grow memory.
+fn keep_tail(mut pipe: Box<dyn Read + Send>, shared: &Shared) {
+    let mut line = Vec::with_capacity(400);
+    let mut chunk = [0u8; 4096];
+    let push = |line: &mut Vec<u8>| {
+        let text = String::from_utf8_lossy(line).trim().to_owned();
+        line.clear();
+        if text.is_empty() {
+            return;
+        }
+        if let Ok(mut lines) = shared.log.lock() {
+            if lines.len() >= 40 {
+                lines.pop_front();
+            }
+            lines.push_back(text);
+        }
+    };
+    while let Ok(n) = pipe.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        for &byte in &chunk[..n] {
+            if byte == b'\n' {
+                push(&mut line);
+            } else if line.len() < 400 {
+                line.push(byte);
+            }
+        }
+    }
+    push(&mut line);
 }
 
 /// bwrap around llama-server: no network, read-only system and model, GPU devices, and
