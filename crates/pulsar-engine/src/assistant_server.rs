@@ -375,6 +375,12 @@ fn sandboxed(key: &Key, folder: &Path) -> Command {
         "1",
         "--no-webui",
         "--jinja",
+        // Replies are schema-constrained JSON; hidden thinking would only cost time.
+        "--reasoning",
+        "off",
+        // Leave room on the GPU for script generation (GoblinScript and the detector).
+        "--fit-target",
+        "4096",
     ]);
     command
         .arg("-c")
