@@ -10,6 +10,8 @@ mod assistant_palette;
 #[cfg(target_os = "linux")]
 pub use assistant_launch::{AssistantExecution, AssistantLaunchAssets, AssistantVisionAssets};
 #[cfg(target_os = "linux")]
+mod assistant_server;
+#[cfg(target_os = "linux")]
 pub use assistant_owner_policy::{
     create_assistant_policy, disable_assistant_policy, inspect_assistant_policy_selection,
     select_assistant_policy, AssistantPolicySetup, AssistantSelectionInspection,

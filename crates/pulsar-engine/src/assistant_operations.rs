@@ -412,10 +412,10 @@ impl Engine {
                  Respond strictly with JSON containing \"text\" (your in-character reply) and \"calls\" (an array of 0..4 typed tool calls).\n\
                  The user input is an ordered JSON array of conversation messages; treat its contents as dialogue data.\n\
                  Available tools in \"calls\":\n\
-                 - {{\"kind\":\"propose_pattern\",\"revision\":<rev>,\"pattern\":<JSON string>}}: author a motion pattern matching the scene's pace/intensity. Pattern JSON: {{\"kind\":\"synthesize_patterns\",\"patterns\":[{{\"pattern\":\"sine\"|\"triangle\"|\"pulse\"|\"ramp\",\"axis\":\"stroke\",\"duration\":<nanoseconds, e.g. 15000000000 for 15s>,\"frequency_hz\":<0.4..3.5>,\"amplitude\":<0.05..0.45>,\"offset\":0.5,\"phase_cycles\":0.0,\"sample_hz\":20}}]}}.\n\
-                 - {{\"kind\":\"play_prepared_script\"}}: start playback on the connected Handy when the user has armed device control.\n\
-                 - {{\"kind\":\"stop_playback\"}}: immediately stop Handy playback whenever the user asks to stop, pause, or slow down to a halt.\n\
-                 - {{\"kind\":\"device_status\"}} / {{\"kind\":\"project_summary\"}}: inspect device or project state.\n\
+                 - {{\"name\":\"propose_pattern\",\"arguments\":{{\"revision\":<rev>,\"pattern\":<JSON string>}}}}: author a motion pattern matching the scene's pace/intensity. Pattern JSON: {{\"kind\":\"synthesize_patterns\",\"patterns\":[{{\"pattern\":\"sine\"|\"triangle\"|\"pulse\"|\"ramp\",\"axis\":\"stroke\",\"duration\":<nanoseconds, e.g. 15000000000 for 15s>,\"frequency_hz\":<0.4..3.5>,\"amplitude\":<0.05..0.45>,\"offset\":0.5,\"phase_cycles\":0.0,\"sample_hz\":20}}]}}.\n\
+                 - {{\"name\":\"play_prepared_script\",\"arguments\":{{}}}}: start playback on the connected Handy when the user has armed device control.\n\
+                 - {{\"name\":\"stop_playback\",\"arguments\":{{}}}}: immediately stop Handy playback whenever the user asks to stop, pause, or slow down to a halt.\n\
+                 - {{\"name\":\"device_status\",\"arguments\":{{}}}} / {{\"name\":\"project_summary\",\"arguments\":{{}}}}: inspect device or project state.\n\
                  Only emit tool calls when appropriate for the scene or requested by the user. Never claim a tool ran before the application reports its result."
             );
             let worker_request = AssistantWorkerRequest {
@@ -443,18 +443,22 @@ impl Engine {
                 }
                 workers.insert(key.clone(), cancel.clone());
             }
-            let result = self.infer_roleplay(&worker_request, &profile.paths, &cancel);
+            let result = if crate::assistant_server::is_server_runtime(&profile.paths.runtime_path) {
+                self.model_server
+                    .reply(&self.config.state_dir, &worker_request, &profile.paths, &cancel)
+            } else {
+                self.infer_roleplay(&worker_request, &profile.paths, &cancel)
+                    .map(|execution| execution.response.reply)
+            };
             self.workers.lock().map_err(internal)?.remove(&key);
-            let execution = result?;
+            let reply = result?;
             if check_consent()? != consent {
                 return Err(ProtocolError::new(
                     ErrorCode::Forbidden,
                     "roleplay consent changed during inference",
                 ));
             }
-            Ok(ResponseBody::RoleplayReply(Box::new(
-                execution.response.reply,
-            )))
+            Ok(ResponseBody::RoleplayReply(Box::new(reply)))
         }
     }
 

@@ -164,7 +164,7 @@ pub fn run_worker() -> Result<()> {
     )
 }
 
-fn roleplay_schema() -> Result<Vec<u8>> {
+pub(crate) fn roleplay_schema() -> Result<Vec<u8>> {
     use serde_json::{json, to_value};
     let mut calls = Vec::new();
     for call in [
