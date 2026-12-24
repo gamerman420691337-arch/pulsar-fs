@@ -93,6 +93,11 @@ pub enum DesktopPlaybackAction {
     SetClimax {
         preset: Option<ClimaxPreset>,
     },
+    /// Turn every position sent to the device upside down (0 becomes 100), for a
+    /// script made the other way up. Stays on across videos until turned off.
+    SetInvert {
+        on: bool,
+    },
     Open {
         video: PathBuf,
         script: PathBuf,
@@ -306,6 +311,8 @@ pub struct DesktopPlaybackStatus {
     pub loop_range: Option<LoopRange>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub climax: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inverted: bool,
     /// The Handy is on Bluetooth; otherwise a connected one goes through the cloud.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bluetooth: bool,

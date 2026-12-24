@@ -17,6 +17,8 @@ pub(crate) struct StrokeView {
     /// Action times in milliseconds and positions 0..=100, sorted by time.
     times: Vec<f64>,
     pos: Vec<f32>,
+    /// Drawn upside down, matching what the device is sent.
+    inverted: bool,
 }
 
 impl StrokeView {
@@ -35,6 +37,17 @@ impl StrokeView {
         self.path = path.to_owned();
         self.modified = modified;
         (self.times, self.pos) = read(Path::new(path)).unwrap_or_default();
+        if self.inverted {
+            self.pos.iter_mut().for_each(|p| *p = 100.0 - *p);
+        }
+    }
+
+    /// Draw the script upside down, as the device plays it.
+    pub(crate) fn set_inverted(&mut self, on: bool) {
+        if on != self.inverted {
+            self.inverted = on;
+            self.pos.iter_mut().for_each(|p| *p = 100.0 - *p);
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
