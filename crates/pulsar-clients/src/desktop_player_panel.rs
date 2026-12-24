@@ -565,6 +565,13 @@ seek_ms: 0,
         });
     }
 
+    fn toggle_invert(&mut self) {
+        let on = !self.status.inverted;
+        self.queued
+            .retain(|action| !matches!(action, DesktopPlaybackAction::SetInvert { .. }));
+        self.enqueue(DesktopPlaybackAction::SetInvert { on });
+    }
+
     fn toggle_climax(&mut self) {
         let on = !self.status.climax;
         self.send_climax(on);
@@ -658,6 +665,14 @@ seek_ms: 0,
             if self.status.climax {
                 self.send_climax(true);
             }
+        }
+        ui.separator();
+        if ui
+            .selectable_label(self.status.inverted, egui::RichText::new("↕ Invert").strong())
+            .on_hover_text("Play the script upside down: top becomes bottom (I)")
+            .clicked()
+        {
+            self.toggle_invert();
         }
     }
 
@@ -810,15 +825,19 @@ seek_ms: 0,
             self.stroke_pct = (i16::from(self.stroke_pct) + step).clamp(10, 100) as u8;
             self.stroke_dirty = true;
         }
-        let (l, open, close, c) = context.input(|i| {
+        let (l, open, close, c, inv) = context.input(|i| {
             let plain = !i.modifiers.command && !i.modifiers.alt;
             (
                 plain && i.key_pressed(egui::Key::L),
                 plain && i.key_pressed(egui::Key::OpenBracket),
                 plain && i.key_pressed(egui::Key::CloseBracket),
                 plain && i.key_pressed(egui::Key::C),
+                plain && i.key_pressed(egui::Key::I),
             )
         });
+        if inv {
+            self.toggle_invert();
+        }
         if l {
             self.toggle_loop();
         }
@@ -838,6 +857,7 @@ seek_ms: 0,
 
     /// Video with the speed bar beside it, then the transport controls.
     fn video_block(&mut self, ui: &mut egui::Ui, height: f32) {
+        self.strokes.set_inverted(self.status.inverted);
         self.strokes.follow(&self.script);
         let width = ui.available_width() - 96.0;
         let now = self.video_view.position_ms() as f64;

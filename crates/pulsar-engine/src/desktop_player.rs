@@ -383,6 +383,8 @@ struct Player {
     /// Playback reached the loop end; the supervisor jumps back.
     loop_due: bool,
     climax: Option<Climax>,
+    /// Positions go to the device upside down.
+    inverted: bool,
 }
 
 struct Climax {
@@ -455,6 +457,7 @@ impl Default for Player {
             looping: None,
             loop_due: false,
             climax: None,
+            inverted: false,
         }
     }
 }
@@ -527,8 +530,16 @@ impl Player {
             .climax
             .as_ref()
             .map(|climax| climax_actions(climax, self.max_speed));
+        let source = climax.as_deref().unwrap_or(&self.raw);
+        let flipped: Vec<(i64, i32)>;
+        let source = if self.inverted {
+            flipped = source.iter().map(|&(at, pos)| (at, 100 - pos.clamp(0, 100))).collect();
+            &flipped
+        } else {
+            source
+        };
         let (points, limits_applied) = build_points(
-            climax.as_deref().unwrap_or(&self.raw),
+            source,
             self.max_speed,
             self.min_pct as f32,
             self.max_pct as f32,
@@ -1103,6 +1114,14 @@ impl Player {
                 self.loop_due = false;
             }
             Action::SetClimax { preset } => self.set_climax(preset, shared, epoch)?,
+            Action::SetInvert { on } => {
+                self.inverted = on;
+                self.points();
+                if self.playing {
+                    let position = self.mpv.as_mut().context("Open a video first")?.state()?.position_ms;
+                    self.refresh_motion(position, shared, epoch)?;
+                }
+            }
             Action::SetHandyConnection { connection_key } => {
                 self.connection_key = Some(connection_key.expose().to_string());
             }
@@ -1443,6 +1462,7 @@ fn run(shared: Arc<Shared>, directory: PathBuf) {
             status.connected = player.device_on();
             status.loop_range = player.looping;
             status.climax = player.climax.is_some();
+            status.inverted = player.inverted;
             status.bluetooth = player.ble_on && player.device_on();
             status.expires_in_ms = player.armed_until.map_or(0, |t| {
                 t.saturating_duration_since(Instant::now()).as_millis() as u64
