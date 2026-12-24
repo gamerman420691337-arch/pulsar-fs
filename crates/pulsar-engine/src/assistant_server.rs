@@ -14,10 +14,14 @@ use crate::AssistantLaunchAssets;
 use pulsar_protocol::*;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     fs::File,
-    io::{Read, Write},
-    os::unix::{fs::MetadataExt, net::UnixStream},
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{FileTypeExt, MetadataExt},
+        net::UnixStream,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -67,8 +71,18 @@ struct Shared {
     busy: AtomicBool,
     stop: AtomicBool,
     exited: AtomicBool,
-    /// The end of the server's log, kept once it has stopped.
-    tail: Mutex<String>,
+    /// The server's last output lines, read through pipes (never from a file the
+    /// sandbox could replace).
+    log: Mutex<VecDeque<String>>,
+}
+
+impl Shared {
+    fn tail(&self) -> String {
+        self.log
+            .lock()
+            .map(|lines| lines.iter().rev().take(6).rev().cloned().collect::<Vec<_>>().join(" | "))
+            .unwrap_or_default()
+    }
 }
 
 fn unavailable(message: impl std::fmt::Display) -> ProtocolError {
@@ -124,7 +138,7 @@ impl ModelServer {
         server.shared.busy.store(false, Ordering::Release);
         match result {
             Err(error) if server.shared.exited.load(Ordering::Acquire) => {
-                let tail = server.shared.tail.lock().map(|t| t.clone()).unwrap_or_default();
+                let tail = server.shared.tail();
                 *running = None;
                 Err(unavailable(format!("{}; the model server stopped: {tail}", error.message)))
             }
@@ -183,23 +197,24 @@ fn start(state_dir: &Path, key: Key, cancel: &AtomicBool) -> Result<Running, Pro
         builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
     let dir = builder.tempdir_in(state_dir).map_err(unavailable)?;
-    let socket = dir.path().join("llama.sock");
+    // Only this inner folder is visible (and writable) inside the sandbox.
+    let shared_folder = dir.path().join("sock");
+    std::fs::create_dir(&shared_folder).map_err(unavailable)?;
+    let socket = shared_folder.join("llama.sock");
     if socket.as_os_str().len() > 100 {
         return Err(unavailable("the Engine state folder path is too long for a socket"));
     }
-    let log_path = dir.path().join("server.log");
-    let log = File::create(&log_path).map_err(unavailable)?;
-    let mut command = sandboxed(&key, dir.path());
+    let mut command = sandboxed(&key, &shared_folder);
     command
         .stdin(Stdio::null())
-        .stdout(log.try_clone().map_err(unavailable)?)
-        .stderr(log);
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let shared = Arc::new(Shared {
         last_used: Mutex::new(Instant::now()),
         busy: AtomicBool::new(true),
         stop: AtomicBool::new(false),
         exited: AtomicBool::new(false),
-        tail: Mutex::new(String::new()),
+        log: Mutex::new(VecDeque::new()),
     });
     let owner = shared.clone();
     let (spawned, outcome) = mpsc::channel();
@@ -210,7 +225,28 @@ fn start(state_dir: &Path, key: Key, cancel: &AtomicBool) -> Result<Running, Pro
         .spawn(move || {
             let dir = dir;
             let mut child = match command.spawn() {
-                Ok(child) => {
+                Ok(mut child) => {
+                    let pipes: [Option<Box<dyn Read + Send>>; 2] = [
+                        child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+                        child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+                    ];
+                    for pipe in pipes.into_iter().flatten() {
+                        let log = owner.clone();
+                        std::thread::spawn(move || {
+                            for line in BufReader::new(pipe).split(b'\n').map_while(Result::ok) {
+                                let line = String::from_utf8_lossy(&line[..line.len().min(400)]).trim().to_owned();
+                                if line.is_empty() {
+                                    continue;
+                                }
+                                if let Ok(mut lines) = log.log.lock() {
+                                    if lines.len() >= 40 {
+                                        lines.pop_front();
+                                    }
+                                    lines.push_back(line);
+                                }
+                            }
+                        });
+                    }
                     let _ = spawned.send(Ok(()));
                     child
                 }
@@ -235,12 +271,10 @@ fn start(state_dir: &Path, key: Key, cancel: &AtomicBool) -> Result<Running, Pro
                 }
             }
             let _ = child.wait();
-            let text = std::fs::read_to_string(dir.path().join("server.log")).unwrap_or_default();
-            let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-            if let Ok(mut tail) = owner.tail.lock() {
-                *tail = lines[lines.len().saturating_sub(6)..].join(" | ");
-            }
+            // Give the pipe readers a moment to take the last lines.
+            std::thread::sleep(Duration::from_millis(200));
             owner.exited.store(true, Ordering::Release);
+            drop(dir);
         })
         .map_err(unavailable)?;
     outcome
@@ -254,8 +288,7 @@ fn start(state_dir: &Path, key: Key, cancel: &AtomicBool) -> Result<Running, Pro
             return Err(ProtocolError::new(ErrorCode::Cancelled, "cancelled while the model loaded"));
         }
         if running.shared.exited.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(200));
-            let tail = running.shared.tail.lock().map(|t| t.clone()).unwrap_or_default();
+            let tail = running.shared.tail();
             return Err(unavailable(format!("the model server stopped while loading: {tail}")));
         }
         if started.elapsed() > START_LIMIT {
@@ -387,7 +420,7 @@ fn call(
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Result<(u16, Vec<u8>), ProtocolError> {
-    let mut stream = UnixStream::connect(socket).map_err(unavailable)?;
+    let mut stream = connect(socket)?;
     stream
         .set_read_timeout(Some(Duration::from_millis(200)))
         .map_err(unavailable)?;
@@ -441,6 +474,26 @@ fn call(
         rest.to_vec()
     };
     Ok((status, body))
+}
+
+/// Connect to the server's socket without following anything the sandbox might have
+/// put in its place: open the name itself (no symlinks), check it is a socket, and
+/// connect through that handle.
+fn connect(socket: &Path) -> Result<UnixStream, ProtocolError> {
+    let name = std::ffi::CString::new(socket.as_os_str().as_bytes())
+        .map_err(|_| unavailable("bad socket path"))?;
+    let fd = unsafe { libc::open(name.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(unavailable(std::io::Error::last_os_error()));
+    }
+    let handle = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    let file = File::from(handle);
+    let kind = file.metadata().map_err(unavailable)?.file_type();
+    if !kind.is_socket() {
+        return Err(unavailable("the model server's socket was replaced"));
+    }
+    use std::os::fd::AsRawFd;
+    UnixStream::connect(format!("/proc/self/fd/{}", file.as_raw_fd())).map_err(unavailable)
 }
 
 fn dechunk(mut data: &[u8]) -> Result<Vec<u8>, ProtocolError> {
