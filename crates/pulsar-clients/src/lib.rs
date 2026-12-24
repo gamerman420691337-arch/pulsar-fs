@@ -1004,8 +1004,16 @@ pub fn run_cli(args: Vec<OsString>, endpoint: &Path, bootstrap: &Path) -> Result
         }
         Commands::Draft { video, output } => {
             let cancel = std::sync::atomic::AtomicBool::new(false);
-            // A private folder with a random name (mode 0700), removed when this returns.
-            let work = tempfile::Builder::new().prefix("pulsar-draft-").tempdir()?;
+            // A private folder with a random name, made exclusively and removed when this
+            // returns. tempfile's default mode follows the umask, so ask for 0700.
+            let mut builder = tempfile::Builder::new();
+            builder.prefix("pulsar-draft-");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            let work = builder.tempdir()?;
             goblin::draft(&video, &output, work.path(), &cancel, &mut |line| eprintln!("{line}"))
                 .map_err(|e| anyhow::anyhow!(e))?;
             println!("{}", output.display());
