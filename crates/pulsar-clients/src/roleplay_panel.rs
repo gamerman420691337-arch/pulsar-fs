@@ -218,6 +218,8 @@ impl RoleplayPanel {
             messages,
             persona: (!self.persona.trim().is_empty()).then(|| self.persona.trim().to_owned()),
         };
+        let mut input = input;
+        input.fit_history();
         if let Err(error) = input.encode_messages() {
             self.status = error.to_string();
             return;

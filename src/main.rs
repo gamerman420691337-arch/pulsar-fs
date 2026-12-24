@@ -343,6 +343,9 @@ fn run() -> Result<()> {
         cpu_threads,
         wall_time_ms,
         worker_memory_bytes,
+        context_tokens,
+        gpu_layers,
+        tier,
         absolute_assets,
         approve_host_inference,
     }) = pulsar_clients::assistant_setup_command(&args)
@@ -361,8 +364,17 @@ fn run() -> Result<()> {
                     cpu_threads,
                     wall_time_ms,
                     worker_memory_bytes,
-                    execution: None,
-                    tier: pulsar_protocol::AssistantHardwareTier::default(),
+                    execution: (context_tokens.is_some() || gpu_layers.is_some()).then(|| {
+                        pulsar_protocol::AssistantExecutionLimits::roleplay(
+                            context_tokens.unwrap_or(16_384),
+                            gpu_layers.unwrap_or(0),
+                        )
+                    }),
+                    tier: match tier.as_deref() {
+                        Some("workstation") => pulsar_protocol::AssistantHardwareTier::Workstation,
+                        Some("standard") => pulsar_protocol::AssistantHardwareTier::Standard,
+                        _ => pulsar_protocol::AssistantHardwareTier::Constrained,
+                    },
                     absolute_assets,
                     approve_host_inference,
                 },

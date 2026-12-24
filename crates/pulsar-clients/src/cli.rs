@@ -354,6 +354,17 @@ pub enum Commands {
         wall_time_ms: u64,
         #[arg(long, default_value_t = 2147483648u64)]
         worker_memory_bytes: u64,
+        /// Context window in tokens. Setting this or --gpu-layers gives the profile
+        /// roleplay execution limits (sampled replies, 512-token answers).
+        #[arg(long)]
+        context_tokens: Option<u32>,
+        /// Model layers on the GPU. With a llama-server runtime, 0 lets it fit the
+        /// model to free GPU memory itself.
+        #[arg(long)]
+        gpu_layers: Option<u16>,
+        /// Hardware class the profile is admitted under.
+        #[arg(long, value_parser = ["constrained", "standard", "workstation"])]
+        tier: Option<String>,
         /// Use legacy absolute asset paths instead of a portable policy-folder root.
         #[arg(long)]
         absolute_assets: bool,

@@ -279,6 +279,9 @@ pub struct Engine {
     fallback_lifetimes: inference_fallback_lifetime::Registry,
     #[cfg(target_os = "linux")]
     assistant_profiles: Mutex<HashMap<AttemptId, assistant_operations::Profile>>,
+    /// The long-lived chat server for llama-server profiles, started on first use.
+    #[cfg(target_os = "linux")]
+    model_server: crate::assistant_server::ModelServer,
     #[cfg(target_os = "linux")]
     assistant_completions: Mutex<HashMap<AttemptId, assistant_operations::Completion>>,
     #[cfg(target_os = "linux")]
@@ -925,6 +928,8 @@ impl Engine {
             fallback_lifetimes: inference_fallback_lifetime::Registry::default(),
             #[cfg(target_os = "linux")]
             assistant_profiles: Mutex::new(HashMap::new()),
+            #[cfg(target_os = "linux")]
+            model_server: Default::default(),
             #[cfg(target_os = "linux")]
             assistant_completions: Mutex::new(HashMap::new()),
             #[cfg(target_os = "linux")]

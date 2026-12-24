@@ -108,6 +108,8 @@ pub(crate) fn run_cli(
             messages: messages.clone(),
             persona: None,
         };
+        let mut input = input;
+        input.fit_history();
         input.encode_messages()?;
         let RoleplayReply { text, calls } = *infer(
             &mut client,

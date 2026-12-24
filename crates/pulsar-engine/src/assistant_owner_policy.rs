@@ -83,6 +83,8 @@ impl Policy {
             std::time::Duration::from_millis(self.wall_time_ms) <= config.worker_timeout,
             "assistant owner deadline exceeds Engine limit"
         );
+        // A model server reads the model in place, so nothing is copied into memory.
+        let server = crate::assistant_server::is_server_runtime(&self.runtime_path);
         let images = self
             .worker_bytes
             .checked_add(self.runtime.byte_len)
@@ -96,13 +98,14 @@ impl Policy {
             })
             .context("assistant image accounting overflow")?;
         ensure!(
-            images
-                .checked_add(256 * 1024 * 1024)
-                .is_some_and(|n| n <= self.worker_memory_bytes),
+            server
+                || images
+                    .checked_add(256 * 1024 * 1024)
+                    .is_some_and(|n| n <= self.worker_memory_bytes),
             "assistant child budget cannot hold mounts/native allowance"
         );
         ensure!(
-            self.worker_memory_bytes
+            server || self.worker_memory_bytes
                 .checked_add(images)
                 .and_then(|n| n.checked_add(2 * 1024 * 1024))
                 .is_some_and(|n| n <= config.max_ram_bytes),
@@ -127,6 +130,10 @@ impl Policy {
         Ok(())
     }
     pub(crate) fn match_worker(&self, worker: &ArtifactIdentity) -> Result<()> {
+        // A model server never runs the companion worker, so a rebuilt worker is fine.
+        if crate::assistant_server::is_server_runtime(&self.runtime_path) {
+            return Ok(());
+        }
         ensure!(
             self.worker_sha256 == worker.sha256 && self.worker_bytes == worker.byte_len,
             "assistant owner policy worker differs from captured companion"
@@ -293,8 +300,8 @@ pub fn create_assistant_policy(
     let runtime_path = asset_path(&options.runtime)?;
     let model_path = asset_path(&options.model)?;
     let worker = measured_identity(&config.worker_executable, config.max_ram_bytes, true)?;
-    let runtime = measured_identity(&options.runtime, config.max_ram_bytes, true)?;
-    let model = measured_identity(&options.model, config.max_ram_bytes, false)?;
+    let runtime = measured_identity(&options.runtime, 128 * 1024 * 1024, true)?;
+    let model = measured_identity(&options.model, MAX_ASSISTANT_MODEL_BYTES, false)?;
     let projector = options
         .projector
         .as_ref()

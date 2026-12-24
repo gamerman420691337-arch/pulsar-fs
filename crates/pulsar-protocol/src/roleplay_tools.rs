@@ -36,6 +36,27 @@ pub struct RoleplayReply {
 
 pub const MAX_ROLEPLAY_HISTORY_MESSAGES: usize = 15;
 
+/// The newest part of a conversation that one turn may carry: at most
+/// [`MAX_ROLEPLAY_HISTORY_MESSAGES`], still starting with the user. Older messages
+/// are left out rather than failing the turn.
+pub fn recent_roleplay_history(messages: &[RoleplayMessage]) -> Vec<RoleplayMessage> {
+    let mut start = messages.len().saturating_sub(MAX_ROLEPLAY_HISTORY_MESSAGES);
+    if (messages.len() - start) % 2 == 0 {
+        start += 1;
+    }
+    messages[start.min(messages.len())..].to_vec()
+}
+
+impl RoleplayTurnInput {
+    /// Drop the oldest exchanges until the history fits the encoded byte bound.
+    pub fn fit_history(&mut self) {
+        self.messages = recent_roleplay_history(&self.messages);
+        while self.messages.len() > 2 && self.encode_messages().is_err() {
+            self.messages.drain(..2);
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoleplaySpeaker {
