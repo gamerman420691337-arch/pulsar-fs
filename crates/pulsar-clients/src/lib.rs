@@ -1004,7 +1004,18 @@ pub fn run_cli(args: Vec<OsString>, endpoint: &Path, bootstrap: &Path) -> Result
         }
         Commands::Draft { video, output } => {
             let cancel = std::sync::atomic::AtomicBool::new(false);
-            goblin::generate(&video, &output, &cancel, &mut |line| eprintln!("{line}"))?;
+            // A private folder with a random name, made exclusively and removed when this
+            // returns. tempfile's default mode follows the umask, so ask for 0700.
+            let mut builder = tempfile::Builder::new();
+            builder.prefix("pulsar-draft-");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            let work = builder.tempdir()?;
+            goblin::draft(&video, &output, work.path(), &cancel, &mut |line| eprintln!("{line}"))
+                .map_err(|e| anyhow::anyhow!(e))?;
             println!("{}", output.display());
             Ok(())
         }
@@ -2283,6 +2294,18 @@ fn generate_to_file_with_pack(
     };
     let job_id = job.job_id.clone();
     let candidate = modality::await_candidate(api, &project, job)?;
+    // The desktop runs this beside GoblinScript and holds GoblinScript's script still
+    // where Pulsar's detector sees no penis (crate::goblin::hold_still).
+    if let Some(path) = std::env::var_os("PULSAR_HOLD_SPANS_OUT") {
+        let spans: Vec<[f64; 2]> = candidate
+            .review
+            .iter()
+            .filter(|f| f.reason.as_str() == "no_penis_on_screen")
+            .map(|f| [f.range.start().as_nanos() as f64 / 1e6, f.range.end().as_nanos() as f64 / 1e6])
+            .collect();
+        std::fs::write(&path, serde_json::to_vec(&serde_json::json!({ "no_penis_on_screen_ms": spans }))?)
+            .with_context(|| format!("could not write {}", Path::new(&path).display()))?;
+    }
     if let Some(output) = output {
         return modality::commit_and_export(api, &project, candidate, output, Axis::Stroke);
     }

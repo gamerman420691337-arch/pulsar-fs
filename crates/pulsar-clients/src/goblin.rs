@@ -77,6 +77,129 @@ pub(crate) fn generate(
     })
 }
 
+/// Draft `video` into `output` the way the library's Generate button does. GoblinScript
+/// drafts the strokes; Pulsar's own generator runs beside it, its detector says where no
+/// penis is on screen, and the script holds still there (the 10% rule in contact_motion.rs:
+/// on the scored clips it held no real strokes and halved the still stretches GoblinScript
+/// moved in). Pulsar's script is the fallback when GoblinScript fails. `work` holds the
+/// two temporary files.
+pub(crate) fn draft(
+    video: &Path,
+    output: &Path,
+    work: &Path,
+    cancel: &AtomicBool,
+    stage: &mut dyn FnMut(String),
+) -> std::result::Result<(), String> {
+    std::fs::create_dir_all(work).map_err(|e| e.to_string())?;
+    let tag = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
+    let (spans, fallback) = (work.join(format!("{tag}.spans.json")), work.join(format!("{tag}.funscript")));
+    let detector = PulsarGenerate::start(video, &fallback, Some(&spans));
+    let drafted = generate(video, output, cancel, stage);
+    let checked = match detector {
+        Ok(detector) => {
+            if drafted.is_ok() {
+                stage("Checking where a penis is on screen".into());
+            }
+            detector.wait(cancel)
+        }
+        Err(error) => Err(error),
+    };
+    let result = match (drafted, checked) {
+        _ if cancel.load(Ordering::SeqCst) => Err("stopped".to_string()),
+        // If the stretches cannot be read or applied, the script stands as drafted.
+        (Ok(()), Ok(())) => {
+            let held = std::fs::read(&spans)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|v| serde_json::from_value::<Vec<[f64; 2]>>(v["no_penis_on_screen_ms"].clone()).ok())
+                .map(|held| hold_still(output, &held));
+            match held {
+                Some(Ok(n)) => stage(format!("Held still in {n} stretches with no penis on screen")),
+                _ => stage("Could not read where a penis is on screen; the script is as drafted".into()),
+            }
+            Ok(())
+        }
+        // Without the detector's answer the GoblinScript script stands as drafted.
+        (Ok(()), Err(e)) => {
+            stage(format!("Pulsar's detector failed ({e}); the script is as drafted"));
+            Ok(())
+        }
+        (Err(_), Ok(())) if fallback.is_file() => {
+            std::fs::rename(&fallback, output).map_err(|e| e.to_string())
+        }
+        (Err(e), _) => Err(truncate(&e.to_string(), 200)),
+    };
+    let _ = std::fs::remove_file(&spans);
+    let _ = std::fs::remove_file(&fallback);
+    result
+}
+
+/// `pulsar generate VIDEO -o OUTPUT` in a child process; with `spans`, it also writes the
+/// stretches its detector found no penis in (PULSAR_HOLD_SPANS_OUT).
+pub(crate) struct PulsarGenerate {
+    child: std::process::Child,
+    reader: thread::JoinHandle<String>,
+    output: PathBuf,
+}
+
+impl PulsarGenerate {
+    pub(crate) fn start(video: &Path, output: &Path, spans: Option<&Path>) -> Result<Self, String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut command = Command::new(exe);
+        command
+            .arg("generate")
+            .arg(video)
+            .arg("-o")
+            .arg(output)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        if let Some(spans) = spans {
+            command.env("PULSAR_HOLD_SPANS_OUT", spans);
+        }
+        let mut child = command.spawn().map_err(|e| format!("could not start the generator: {e}"))?;
+        let stderr = child.stderr.take();
+        let reader = thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut stderr) = stderr {
+                let _ = std::io::Read::read_to_string(&mut stderr, &mut text);
+            }
+            text
+        });
+        Ok(Self { child, reader, output: output.to_path_buf() })
+    }
+
+    pub(crate) fn wait(mut self, cancel: &AtomicBool) -> Result<(), String> {
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                return Err("stopped".into());
+            }
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    let text = self.reader.join().unwrap_or_default();
+                    if status.success() && self.output.is_file() {
+                        return Ok(());
+                    }
+                    let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("generator failed");
+                    return Err(truncate(last.trim(), 160));
+                }
+                Ok(None) => thread::sleep(std::time::Duration::from_millis(200)),
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    }
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        format!("{}…", text.chars().take(max - 1).collect::<String>())
+    }
+}
+
 struct Server {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -252,6 +375,62 @@ impl Drop for Server {
             let _ = self.child.wait();
         }
     }
+}
+
+/// Hold the script still over `spans_ms` (where Pulsar's detector saw no penis): inside a
+/// stretch the position stays where it was when the stretch began (the middle at the very
+/// start). Answers how many stretches were held.
+pub(crate) fn hold_still(script: &Path, spans_ms: &[[f64; 2]]) -> Result<usize> {
+    let mut value: Value = serde_json::from_slice(&std::fs::read(script)?)?;
+    let mut actions: Vec<(f64, f64)> = value["actions"]
+        .as_array()
+        .context("no actions")?
+        .iter()
+        .filter_map(|a| Some((a["at"].as_f64()?, a["pos"].as_f64()?)))
+        .collect();
+    actions.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut spans: Vec<[f64; 2]> = spans_ms.iter().copied().filter(|s| s[1] > s[0]).collect();
+    spans.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let mut merged: Vec<[f64; 2]> = Vec::new();
+    for span in spans {
+        match merged.last_mut() {
+            Some(last) if span[0] <= last[1] + 100.0 => last[1] = last[1].max(span[1]),
+            _ => merged.push(span),
+        }
+    }
+    let at = |actions: &[(f64, f64)], t: f64| -> f64 {
+        match actions.iter().position(|a| a.0 >= t) {
+            None => actions.last().map_or(50.0, |a| a.1),
+            Some(0) => 50.0,
+            Some(i) => {
+                let (a, b) = (actions[i - 1], actions[i]);
+                a.1 + (b.1 - a.1) * (t - a.0) / (b.0 - a.0).max(1e-9)
+            }
+        }
+    };
+    for span in &merged {
+        let level = at(&actions, span[0]);
+        actions.retain(|a| a.0 < span[0] || a.0 > span[1]);
+        actions.push((span[0], level));
+        actions.push((span[1], level));
+        actions.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    value["actions"] = Value::Array(
+        actions
+            .iter()
+            .map(|(t, p)| json!({"at": t.round() as i64, "pos": p.round().clamp(0.0, 100.0) as i64}))
+            .collect(),
+    );
+    if !merged.is_empty() {
+        let held: f64 = merged.iter().map(|s| s[1] - s[0]).sum::<f64>() / 1000.0;
+        let note = format!("; held still for {held:.0} s where Pulsar saw no penis on screen");
+        let description = value["metadata"]["description"].as_str().unwrap_or("").to_string() + &note;
+        value["metadata"]["description"] = Value::String(description);
+    }
+    let part = script.with_extension("funscript.part");
+    std::fs::write(&part, serde_json::to_vec(&value)?)?;
+    std::fs::rename(&part, script)?;
+    Ok(merged.len())
 }
 
 /// GoblinScript's per-video working folders (the transcode and the encoder's latents,
