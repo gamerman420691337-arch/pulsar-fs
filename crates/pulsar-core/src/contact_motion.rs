@@ -21,6 +21,12 @@ pub const PARTNERS: [u32; 6] = [FACE, HAND, PUSSY, BUTT, ANUS, BREAST];
 const SLIDING: [u32; 4] = [PUSSY, BUTT, ANUS, BREAST];
 const MIN_SCORE: f32 = 0.3;
 const WINDOW_S: f64 = 8.0;
+/// Share of a window's frames that must show a penis for the window to count as on screen.
+/// Measured 2026-12-24 by holding GoblinScript's scripts still outside it: at 10% nothing in
+/// the 18 scored clips is held and the still stretches with invented motion halve (14 to 7
+/// of 20); at 30% (the stroke rule above) real strokes are held where the detector misses
+/// the penis (filmed 68.2 to 66.3, drawn 47.1 to 34.3).
+const ON_SCREEN_SHARE: f64 = 0.1;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ContactBox {
@@ -205,8 +211,41 @@ impl ContactMotion {
             })
             .collect();
         let times: Vec<f64> = self.frames.iter().map(|f| f.time_s).collect();
-        let moving = weight.iter().map(|w| *w > 0.25).collect();
-        (steady_strokes(&times, &pos, MIN_STROKE), moving)
+        (steady_strokes(&times, &pos, MIN_STROKE), self.penis_on_screen())
+    }
+
+    /// Per frame, whether a penis is on screen: 8 s windows (half overlapping) where one is
+    /// seen in [`ON_SCREEN_SHARE`] of the frames, Hann-weighted. The weight is taken against
+    /// the windows' coverage, so the first and last second of a video are judged like the rest.
+    pub fn penis_on_screen(&self) -> Vec<bool> {
+        let n = self.frames.len();
+        if n < 4 {
+            return vec![false; n];
+        }
+        let span = self.frames[n - 1].time_s - self.frames[0].time_s;
+        let fps = if span > 0.0 { (n - 1) as f64 / span } else { 30.0 };
+        let seen: Vec<bool> = self.frames.iter().map(|f| f.penis.is_some()).collect();
+        let win = ((WINDOW_S * fps) as usize).clamp(8, n);
+        let hop = (win / 2).max(1);
+        let (mut on, mut cover) = (vec![0.0; n], vec![0.0; n]);
+        let mut s = 0;
+        loop {
+            let e = (s + win).min(n);
+            let counts = fraction(&seen[s..e]) > ON_SCREEN_SHARE;
+            for k in 0..e - s {
+                // Offset by half a frame so no frame, the first included, gets zero weight.
+                let h = (std::f64::consts::PI * (k as f64 + 0.5) / (e - s) as f64).sin().powi(2);
+                cover[s + k] += h;
+                if counts {
+                    on[s + k] += h;
+                }
+            }
+            if e == n {
+                break;
+            }
+            s += hop;
+        }
+        on.iter().zip(&cover).map(|(w, c)| w / c.max(1e-9) > 0.25).collect()
     }
 }
 

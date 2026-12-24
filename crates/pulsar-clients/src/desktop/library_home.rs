@@ -860,57 +860,19 @@ fn generate_script(
         let _ = std::fs::remove_file(&probe);
         ok
     });
+    let generated = cache_dir().with_file_name("generated");
     let output = if writable && !beside.exists() {
         beside
     } else {
-        let dir = cache_dir().with_file_name("generated");
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        dir.join(video.with_extension("funscript").file_name().unwrap_or_default())
+        std::fs::create_dir_all(&generated).map_err(|e| e.to_string())?;
+        generated.join(video.with_extension("funscript").file_name().unwrap_or_default())
     };
     if crate::goblin::binary().is_some() {
-        return crate::goblin::generate(video, &output, cancel, stage)
-            .map(|()| output)
-            .map_err(|e| truncate(&e.to_string(), 200));
+        return crate::goblin::draft(video, &output, &generated.join(".work"), cancel, stage).map(|()| output);
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut child = Command::new(exe)
-        .arg("generate")
-        .arg(video)
-        .arg("-o")
-        .arg(&output)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("could not start the generator: {e}"))?;
-    let stderr = child.stderr.take();
-    let reader = thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(mut stderr) = stderr {
-            let _ = std::io::Read::read_to_string(&mut stderr, &mut text);
-        }
-        text
-    });
-    loop {
-        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("stopped".into());
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let text = reader.join().unwrap_or_default();
-                if status.success() && output.is_file() {
-                    return Ok(output);
-                }
-                let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("generator failed");
-                return Err(truncate(last.trim(), 160));
-            }
-            Ok(None) => thread::sleep(std::time::Duration::from_millis(200)),
-            Err(error) => return Err(error.to_string()),
-        }
-    }
+    crate::goblin::PulsarGenerate::start(video, &output, None)?.wait(cancel).map(|()| output)
 }
+
 
 /// Ask the desktop for a funscript file.
 fn choose_funscript(start: Option<&Path>) -> Option<PathBuf> {
