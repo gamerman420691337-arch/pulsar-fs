@@ -205,7 +205,9 @@ impl EngineConfig {
             max_jobs: 2,
             max_cpu_threads: std::thread::available_parallelism()
                 .map_or(4, |n| n.get().clamp(4, 64) as u16),
-            worker_timeout: Duration::from_secs(60 * 60),
+            // Pulsar's CPU detector reads every frame. A long 4K video on a busy
+            // machine takes well over an hour (Jinx, 8.5 min of 4K: ~2.5 h).
+            worker_timeout: Duration::from_secs(4 * 60 * 60),
             native_image_preparation_timeout: Duration::from_secs(300),
             cuda_owner_policy: None,
             cpu_owner_policy: None,
