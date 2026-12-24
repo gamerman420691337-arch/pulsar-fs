@@ -385,6 +385,12 @@ fn command_inner(
             "--setenv",
             "OPENBLAS_NUM_THREADS",
             "2",
+            // RLIMIT_AS counts reserved address space. glibc reserves 64 MiB per
+            // thread arena, so a 12-thread 4K decode reaches ~2.4 GiB virtual at
+            // ~0.45 GiB resident and fails allocation under the 1.5 GiB cap.
+            "--setenv",
+            "MALLOC_ARENA_MAX",
+            "2",
             "--setenv",
             "PULSAR_WORKER_CONFINED",
             "1",
