@@ -203,6 +203,13 @@ pub enum RoleplayCommands {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Draft a funscript with GoblinScript (installed under <data dir>/pulsar/goblinscript,
+    /// or PULSAR_GOBLINSCRIPT), the generator the library's Generate button uses.
+    Draft {
+        video: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Serve project-scoped tools over MCP stdio.
     Mcp {
         project: String,
