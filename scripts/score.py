@@ -166,6 +166,8 @@ def main():
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--save", help="keep the result under this name")
     parser.add_argument("--compare", help="show the change from a saved result")
+    parser.add_argument("--agreement", default="/mnt/4tb/artifacts/Funscripts/expire/score/agreement",
+                        help="scripts/proto/agreement.py results: fill-in and missing stretches are not scored")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("generate", nargs="*", help="extra `pulsar generate` options, after --")
     args = parser.parse_args()
@@ -194,6 +196,10 @@ def main():
                 script = load(ref["script"])
                 # A reference made for a slightly different cut of the video: move it onto this one.
                 script = (script[0] + ref.get("offset_s", 0.0), script[1])
+                # Where the reference makes up motion the video does not show, or leaves out motion it
+                # does show, neither curve is scored.
+                found = Path(args.agreement) / (Path(ref["video"]).stem + ".json")
+                leave = json.loads(found.read_text())["leave_out"] if found.exists() else []
                 for start in clips(script, args.clips, args.seconds):
                     key = hashlib.sha256(f"{ref['video']}|{start}|{args.seconds}".encode()).hexdigest()[:12]
                     clip, out = work / "clips" / f"{key}.mp4", out_dir / f"{key}.funscript"
@@ -217,15 +223,20 @@ def main():
                     row["seconds"] = round(time.time() - began, 1)
                     generated = load(out) if out.exists() else (np.array([]), np.array([]))
                     truth = curve(script, start, args.seconds)
-                    row.update(compare(truth, curve(generated, 0, args.seconds)))
                     t = np.arange(0, args.seconds, STEP)
+                    out_of_play = np.zeros(len(t), bool)
+                    for a, b, _ in leave:
+                        out_of_play |= (t + start >= a) & (t + start < b)
+                    row["left_out"] = round(100 * float(out_of_play.mean()))
+                    truth = np.where(out_of_play, 50.0, truth)
+                    row.update(compare(truth, np.where(out_of_play, 50.0, curve(generated, 0, args.seconds))))
                     rate = max(1, len(turns(truth)) / 2) / args.seconds
                     row["metronome"] = compare(truth, 50 + 45 * np.sin(2 * np.pi * rate * t))["score"]
                     rows.append(row)
                     print(f"  {row['video'][:22]:22} {int(start // 60):3}:{int(start % 60):02}  score {row['score']:5.1f}  "
                           f"timing {row['timing']:4.0f}  depth {row['depth']:4.0f}  shape {row['shape']:4.0f}  "
                           f"strokes {row['gen_turns'] // 2}/{row['ref_turns'] // 2}  best lag {row['best_lag_ms']:+} ms "
-                          f"({row['best_corr']:+.2f})  {row['seconds']}s  {row.get('error', '')}", flush=True)
+                          f"({row['best_corr']:+.2f})  left out {row['left_out']}%  {row['seconds']}s  {row.get('error', '')}", flush=True)
         finally:
             engine.terminate()
             try:
