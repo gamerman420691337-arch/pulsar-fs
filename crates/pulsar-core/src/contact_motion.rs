@@ -206,7 +206,7 @@ impl ContactMotion {
             .collect();
         let times: Vec<f64> = self.frames.iter().map(|f| f.time_s).collect();
         let moving = weight.iter().map(|w| *w > 0.25).collect();
-        (smooth_reversals(&times, &pos, MIN_STROKE), moving)
+        (steady_strokes(&times, &pos, MIN_STROKE), moving)
     }
 }
 
@@ -284,10 +284,70 @@ pub const MIN_STROKE: f64 = 0.15;
 /// Drop reversals smaller than `min`: a turn counts only once the signal has moved `min`
 /// back from its last extreme. The kept turning points are joined by straight lines.
 pub fn smooth_reversals(times: &[f64], pos: &[f64], min: f64) -> Vec<f64> {
-    let n = pos.len();
-    if n < 3 || times.len() != n {
+    if pos.len() < 3 || times.len() != pos.len() {
         return pos.to_vec();
     }
+    let keep = reversal_points(pos, min);
+    let values: Vec<f64> = keep.iter().map(|&i| pos[i]).collect();
+    connect(times, &keep, &values)
+}
+
+/// Half-strokes in a row before a rhythm counts as steady.
+pub const STEADY_MIN: usize = 6;
+
+/// Like [`smooth_reversals`], and a steady rhythm keeps one stroke: in a run of at least
+/// [`STEADY_MIN`] half-strokes whose length and size stay near the run's median, every top
+/// takes the run's median top and every bottom its median bottom. Only a real change of
+/// rhythm or depth ends a run, so the stroke holds until the motion itself changes.
+pub fn steady_strokes(times: &[f64], pos: &[f64], min: f64) -> Vec<f64> {
+    if pos.len() < 3 || times.len() != pos.len() {
+        return pos.to_vec();
+    }
+    let keep = reversal_points(pos, min);
+    let mut values: Vec<f64> = keep.iter().map(|&i| pos[i]).collect();
+    let m = keep.len();
+    let mut s = 0;
+    while s + 1 < m {
+        let mut e = s + 1;
+        let mut durs = vec![times[keep[e]] - times[keep[s]]];
+        let mut amps = vec![(pos[keep[e]] - pos[keep[s]]).abs()];
+        while e + 1 < m {
+            let d = times[keep[e + 1]] - times[keep[e]];
+            let a = (pos[keep[e + 1]] - pos[keep[e]]).abs();
+            let (md, ma) = (median(&durs), median(&amps));
+            if d < 0.65 * md || d > 1.5 * md || a < 0.6 * ma || a > 1.6 * ma {
+                break;
+            }
+            durs.push(d);
+            amps.push(a);
+            e += 1;
+        }
+        if e - s >= STEADY_MIN {
+            let top = |j: usize| {
+                let next = if j < e { pos[keep[j + 1]] } else { pos[keep[j - 1]] };
+                pos[keep[j]] > next
+            };
+            let tops: Vec<f64> = (s..=e).filter(|&j| top(j)).map(|j| pos[keep[j]]).collect();
+            let bottoms: Vec<f64> = (s..=e).filter(|&j| !top(j)).map(|j| pos[keep[j]]).collect();
+            let (hi, lo) = (median(&tops), median(&bottoms));
+            for j in s..=e {
+                values[j] = if top(j) { hi } else { lo };
+            }
+        }
+        s = e;
+    }
+    connect(times, &keep, &values)
+}
+
+fn median(v: &[f64]) -> f64 {
+    let mut v = v.to_vec();
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// Indices of the turning points that survive [`smooth_reversals`], plus both ends.
+fn reversal_points(pos: &[f64], min: f64) -> Vec<usize> {
+    let n = pos.len();
     let mut keep = vec![0];
     let mut ext = 0;
     let mut dir = 0.0_f64;
@@ -311,18 +371,24 @@ pub fn smooth_reversals(times: &[f64], pos: &[f64], min: f64) -> Vec<f64> {
     keep.push(ext);
     keep.push(n - 1);
     keep.dedup();
-    let mut out = Vec::with_capacity(n);
+    keep
+}
+
+/// Straight lines between the points `keep[j]` placed at `values[j]`, sampled at every time.
+fn connect(times: &[f64], keep: &[usize], values: &[f64]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(times.len());
     let mut j = 0;
-    for i in 0..n {
+    for i in 0..times.len() {
         while j + 1 < keep.len() - 1 && keep[j + 1] <= i {
             j += 1;
         }
-        let (a, b) = (keep[j], keep[(j + 1).min(keep.len() - 1)]);
-        if b == a || times[b] <= times[a] {
-            out.push(pos[a]);
+        let (a, b) = (j, (j + 1).min(keep.len() - 1));
+        let (ta, tb) = (times[keep[a]], times[keep[b]]);
+        if b == a || tb <= ta {
+            out.push(values[a]);
         } else {
-            let f = ((times[i] - times[a]) / (times[b] - times[a])).clamp(0.0, 1.0);
-            out.push(pos[a] + (pos[b] - pos[a]) * f);
+            let f = ((times[i] - ta) / (tb - ta)).clamp(0.0, 1.0);
+            out.push(values[a] + (values[b] - values[a]) * f);
         }
     }
     out
@@ -639,6 +705,31 @@ mod tests {
         let out = super::smooth_reversals(&times, &pos, super::MIN_STROKE);
         let turns = out.windows(3).filter(|w| (w[1] - w[0]) * (w[2] - w[1]) < 0.0).count();
         assert!((18..=22).contains(&turns), "{turns} turns");
+    }
+
+    #[test]
+    fn steady_rhythm_keeps_one_stroke_and_a_new_depth_starts_a_new_one() {
+        // 1.2 strokes a second; depth wobbles stroke to stroke, then gets much shallower at 10 s.
+        let times: Vec<f64> = (0..600).map(|i| f64::from(i) / 30.0).collect();
+        let pos: Vec<f64> = times
+            .iter()
+            .map(|t| {
+                let wobble = [0.36, 0.44, 0.40, 0.33, 0.45, 0.38][(t * 2.4) as usize % 6];
+                let size = if *t < 10.0 { wobble } else { 0.15 };
+                0.5 + size * (t * 1.2 * std::f64::consts::TAU).sin()
+            })
+            .collect();
+        let out = super::steady_strokes(&times, &pos, 0.15);
+        let peaks = |a: f64, b: f64| -> Vec<f64> {
+            (1..out.len() - 1)
+                .filter(|&i| times[i] > a && times[i] < b && out[i] > out[i - 1] && out[i] >= out[i + 1])
+                .map(|i| out[i])
+                .collect()
+        };
+        let early = peaks(0.5, 9.5);
+        assert!(early.len() >= 8 && early.iter().all(|p| (p - early[0]).abs() < 1e-9), "{early:?}");
+        let late = peaks(11.0, 19.5);
+        assert!(late.iter().all(|p| *p < 0.7), "{late:?}");
     }
 
     use super::*;
