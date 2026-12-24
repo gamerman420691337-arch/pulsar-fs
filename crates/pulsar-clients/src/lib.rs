@@ -1004,10 +1004,10 @@ pub fn run_cli(args: Vec<OsString>, endpoint: &Path, bootstrap: &Path) -> Result
         }
         Commands::Draft { video, output } => {
             let cancel = std::sync::atomic::AtomicBool::new(false);
-            let work = std::env::temp_dir().join(format!("pulsar-draft-{}", std::process::id()));
-            let drafted = goblin::draft(&video, &output, &work, &cancel, &mut |line| eprintln!("{line}"));
-            let _ = std::fs::remove_dir(&work);
-            drafted.map_err(|e| anyhow::anyhow!(e))?;
+            // A private folder with a random name (mode 0700), removed when this returns.
+            let work = tempfile::Builder::new().prefix("pulsar-draft-").tempdir()?;
+            goblin::draft(&video, &output, work.path(), &cancel, &mut |line| eprintln!("{line}"))
+                .map_err(|e| anyhow::anyhow!(e))?;
             println!("{}", output.display());
             Ok(())
         }
