@@ -1373,6 +1373,9 @@ fn generate(
     if decoder.next()?.is_some() {
         bail!("decoder produced frames absent from its source index");
     }
+    // Each stretch with no penis on screen, kept apart: review_spans holds one covering
+    // span per reason, which would also cover the contact between two such stretches.
+    let mut no_penis: Vec<(ProjectTime, ProjectTime)> = Vec::new();
     if let Some(contact) = contact.as_ref() {
         // No penis on screen: no motion. The device holds still and the stretch is flagged.
         let (positions, moving) = contact.motion();
@@ -1383,7 +1386,10 @@ fn generate(
                 evidence
             } else {
                 let end = actions.get(slot + 1).map_or(time.checked_add(1)?, |next| next.time());
-                record_review(&mut review_spans, "no_penis_on_screen".to_owned(), time, end, EvidenceKind::Synthesized)?;
+                match no_penis.last_mut() {
+                    Some(last) if last.1 >= time => last.1 = last.1.max(end),
+                    _ => no_penis.push((time, end)),
+                }
                 EvidenceKind::Synthesized
             };
             actions[slot] = MotionAction::new(time, NormalizedPosition::new(positions[frame])?, evidence)?;
@@ -1408,7 +1414,29 @@ fn generate(
         gaps = joined;
     }
     let program = MotionProgram::new(vec![MotionTrack::with_gaps(Axis::Stroke, actions, gaps)?])?;
-    let review = finish_reviews(review_spans, Some(Axis::Stroke))?;
+    let mut review = finish_reviews(review_spans, Some(Axis::Stroke))?;
+    // Within the flag budget, join the stretches separated by the shortest gaps.
+    while !no_penis.is_empty() && review.len() + no_penis.len() > MAX_REVIEW_FLAGS {
+        let i = (0..no_penis.len() - 1)
+            .min_by_key(|&i| no_penis[i + 1].0.as_nanos().saturating_sub(no_penis[i].1.as_nanos()))
+            .unwrap_or(0);
+        if i + 1 >= no_penis.len() {
+            no_penis.clear();
+            break;
+        }
+        no_penis[i].1 = no_penis[i + 1].1;
+        no_penis.remove(i + 1);
+    }
+    for (start, end) in no_penis {
+        review.push(ReviewFlag {
+            axis: Some(Axis::Stroke),
+            range: TimeRange::new(start, end)?,
+            reason: ReviewReason::new("no_penis_on_screen".to_owned())?,
+            evidence: EvidenceKind::Synthesized,
+            confidence: None,
+        });
+    }
+    validate_reviews(&review)?;
     let program_artifact = artifacts::write_json(
         &request.output_dir,
         "candidate.json",
